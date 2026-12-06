@@ -4,8 +4,8 @@ This document defines the `muxtls/1` wire protocol. The key words **MUST**,
 **MUST NOT**, **SHOULD**, and **MAY** are normative.
 
 Version 1 multiplexes ordered bidirectional streams over one TLS-protected TCP
-connection. TLS provides confidentiality, integrity, authentication according
-to the deployment's TLS configuration, and reliable ordered delivery. muxtls
+connection. TCP provides reliable ordered delivery. TLS protects the byte
+stream and authenticates peers according to the endpoint configuration. muxtls
 provides stream identification, framing, stream lifecycle signaling, and
 connection-level and stream-level receive-credit flow control.
 

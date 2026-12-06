@@ -1,65 +1,43 @@
-[crates-badge]: https://img.shields.io/crates/v/muxtls.svg
-[crates-url]: https://crates.io/crates/muxtls
-[doc-url]: https://docs.rs/muxtls/latest/muxtls
-[license-badge]: https://img.shields.io/crates/l/muxtls.svg
+# muxtls
 
-# muxtls [![Crates.io][crates-badge]][crates-url] ![License][license-badge]
-
-Multiplexed streams over TLS/TCP
-
-## Features
-- TLS-secured client/server transport using `rustls` + `tokio-rustls`
-- Protocol isolation through the `muxtls/1` ALPN identifier
-- Multiple independent bidirectional logical streams over one TLS/TCP connection
-- Bounded-memory runtime with per-frame, per-stream, and per-connection limits
-- Optional protocol keepalive and inbound idle timeouts
-- Optional mutual TLS and verified peer certificate access
-- Stream-oriented API with async backpressure
-- `SendStream` implements `tokio::io::AsyncWrite`
-- `RecvStream` implements `tokio::io::AsyncRead`
-
-## Crates
-- `muxtls-proto`: Transport-agnostic wire protocol
-  - QUIC-style `VarInt`
-  - `Frame` definitions and encode/decode routines
-  - Protocol error types (`ProtoError`, `ErrorCode`)
-- `muxtls`: Async transport implementation
-  - TLS over TCP endpoint/connection/stream runtime
-  - Stream multiplexing and bounded-memory backpressure
-  - Depends on `muxtls-proto` for wire format
-
-## Quick start
+`muxtls` multiplexes bidirectional streams over a single TLS/TCP connection
+using Tokio and rustls. Streams have independent send and receive directions,
+with flow control and buffer limits at both stream and connection level.
 
 ```toml
 [dependencies]
 muxtls = "0.4"
 ```
 
-API documentation is available on [docs.rs][doc-url].  
+Create a client or server with `Endpoint`. Use `Connection::open_bi` to open
+a stream and `Connection::accept_bi` to accept one. Keep a connection handle
+alive while using its streams. Each direction supports either chunk operations
+or Tokio's `AsyncRead` and `AsyncWrite` traits. Use `finish` or
+`AsyncWriteExt::shutdown` to finish sending. See the [API documentation](https://docs.rs/muxtls).
 
-## Wire Format Overview
+## Echo example
 
-`muxtls` uses a four-byte big-endian length prefix followed by a frame encoded
-by `muxtls-proto`. Client-initiated stream IDs are even, server-initiated stream
-IDs are odd, and each side announces IDs monotonically with `OPEN_STREAM`.
-See [the version 1 specification](muxtls-proto/PROTOCOL.md) and
-[version 1 conformance vectors](muxtls-proto/test-vectors/v1.json).
+Run the server and client in separate terminals:
 
-Supported frame types include OPEN_STREAM, STREAM, RESET_STREAM, PING,
-CONNECTION_CLOSE, SETTINGS, MAX_DATA, MAX_STREAM_DATA and STOP_SENDING.
-Connection and stream credit propagate backpressure to the peer. Graceful close
-has a finite configurable drain deadline, immediate abort is available, and
-`wait_closed` waits for transport/task release. Choose chunk operations or
-AsyncRead/AsyncWrite per stream direction; mixing them returns an error.
+```console
+cargo run -p muxtls --example echo_server
+cargo run -p muxtls --example echo_client
+```
 
-## Examples
-- `cargo run -p muxtls --example echo_server`
-- `cargo run -p muxtls --example echo_client`
+The examples use a self-signed localhost certificate and disable client-side
+certificate verification for this demonstration. For deployed services, load
+the server certificate and key with `ServerConfig::from_pem_files`. Configure
+clients with native roots, explicit custom roots, or the optional
+`platform-verifier` feature for platform certificate verification.
 
-The examples generate and bypass verification of a development certificate.
-Use `ServerConfig::from_pem_files` and `ClientConfig::with_native_roots` (or
-explicit custom roots) in deployed services.
+For mutual TLS, configure trusted client roots with
+`ServerConfig::from_der_with_client_auth` and supply a client identity using
+a `ClientConfig` constructor ending in `_and_client_auth`.
+`Connection::peer_identity` exposes the certificate chain from the handshake.
 
-For mutual TLS, use the client `*_and_client_auth` constructors and
-`ServerConfig::from_der_with_client_auth`, then inspect the verified certificate
-chain with `Connection::peer_identity`.
+## Protocol
+
+Peers negotiate `muxtls/1` through TLS ALPN. The `muxtls-proto` crate provides
+the transport-independent codec. The [wire specification](https://github.com/foctal/muxtls/blob/main/muxtls-proto/PROTOCOL.md)
+defines framing and stream lifecycle. See also the [flow-control rules](https://github.com/foctal/muxtls/blob/main/muxtls-proto/FLOW_CONTROL.md)
+and [conformance vectors](https://github.com/foctal/muxtls/blob/main/muxtls-proto/test-vectors/v1.json).
