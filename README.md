@@ -6,7 +6,7 @@ with flow control and buffer limits at both stream and connection level.
 
 ```toml
 [dependencies]
-muxtls = "0.4"
+muxtls = "0.5"
 ```
 
 Create a client or server with `Endpoint`. Use `Connection::open_bi` to open
