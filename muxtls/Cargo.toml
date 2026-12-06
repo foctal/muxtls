@@ -6,7 +6,6 @@ authors.workspace = true
 rust-version.workspace = true
 description = "Multiplexed streams over TLS/TCP"
 repository.workspace = true
-homepage.workspace = true
 readme = "../README.md"
 keywords = ["network", "tls", "stream", "multiplexing"]
 categories = ["network-programming", "asynchronous"]
@@ -14,7 +13,7 @@ license.workspace = true
 
 [features]
 default = []
-platform-verifier = ["dep:rustls-platform-verifier"]
+platform-verifier = ["dep:rustls-platform-verifier", "dep:webpki-root-certs"]
 fuzzing = []
 
 [dependencies]
@@ -22,6 +21,8 @@ bytes.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
+# rustls also accepts versions affected by RUSTSEC-2026-0382 in downstream lockfiles.
+rustls-webpki = { version = "0.103.16", default-features = false }
 rustls-native-certs.workspace = true
 rustls-platform-verifier = { workspace = true, optional = true }
 rcgen.workspace = true
@@ -30,6 +31,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 muxtls-proto.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The platform verifier uses bundled roots on WebAssembly (RUSTSEC-2026-0383).
+webpki-root-certs = { version = "1.0.10", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "net", "io-util", "time"] }

@@ -6,7 +6,6 @@ authors.workspace = true
 rust-version.workspace = true
 description = "Wire protocol definitions and codec for muxtls"
 repository.workspace = true
-homepage.workspace = true
 readme = "../README.md"
 keywords = ["network", "protocol"]
 categories = ["network-programming"]

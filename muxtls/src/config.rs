@@ -9,6 +9,7 @@ use rustls::DigitallySignedStruct;
 use rustls::RootCertStore;
 use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 
@@ -32,7 +33,7 @@ impl ClientConfig {
     /// Builds a client config from native platform root certificates.
     pub fn with_native_roots() -> Result<Self> {
         let roots = native_roots()?;
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = client_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
@@ -45,9 +46,9 @@ impl ClientConfig {
     /// Builds a client config using platform certificate verification.
     #[cfg(feature = "platform-verifier")]
     pub fn with_platform_verifier() -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = rustls_platform_verifier::Verifier::new(provider)?;
-        let mut config = rustls::ClientConfig::builder()
+        let builder = client_builder()?;
+        let verifier = rustls_platform_verifier::Verifier::new(builder.crypto_provider().clone())?;
+        let mut config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -69,9 +70,9 @@ impl ClientConfig {
                 "at least one client certificate is required".to_owned(),
             ));
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = rustls_platform_verifier::Verifier::new(provider)?;
-        let mut config = rustls::ClientConfig::builder()
+        let builder = client_builder()?;
+        let verifier = rustls_platform_verifier::Verifier::new(builder.crypto_provider().clone())?;
+        let mut config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_client_auth_cert(client_certs, client_key)
@@ -85,7 +86,8 @@ impl ClientConfig {
 
     /// Builds an insecure testing-only client config that skips certificate verification.
     pub fn dangerous_insecure_no_verify_for_testing() -> Self {
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = client_builder()
+            .expect("the configured crypto provider must support a default TLS version")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureNoVerify))
             .with_no_client_auth();
@@ -99,7 +101,7 @@ impl ClientConfig {
     /// Creates a client config that trusts one or more custom root certificates.
     pub fn with_custom_roots(certs: Vec<CertificateDer<'static>>) -> Result<Self> {
         let roots = root_store(certs, "custom root")?;
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = client_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
@@ -143,7 +145,7 @@ impl ClientConfig {
                 "at least one client certificate is required".to_owned(),
             ));
         }
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = client_builder()?
             .with_root_certificates(roots)
             .with_client_auth_cert(client_certs, client_key)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -191,7 +193,8 @@ impl ServerConfig {
                 "at least one server certificate is required".to_owned(),
             ));
         }
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -214,10 +217,15 @@ impl ServerConfig {
             ));
         }
         let client_roots = Arc::new(root_store(client_roots, "client root")?);
-        let verifier = WebPkiClientVerifier::builder(client_roots)
-            .build()
-            .map_err(|e| Error::Config(e.to_string()))?;
-        let mut config = rustls::ServerConfig::builder()
+        let builder = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            client_roots,
+            builder.crypto_provider().clone(),
+        )
+        .build()
+        .map_err(|e| Error::Config(e.to_string()))?;
+        let mut config = builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -243,25 +251,45 @@ impl ServerConfig {
     }
 }
 
+fn ring_provider() -> Arc<CryptoProvider> {
+    static RING: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    // Keep the existing ring backend as the fallback for applications without a provider.
+    #[allow(deprecated)]
+    RING.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
+fn crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(ring_provider)
+}
+
+fn client_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    Ok(
+        rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?,
+    )
+}
+
 fn native_roots() -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let cert_result = rustls_native_certs::load_native_certs();
-    for cert in cert_result.certs {
-        roots.add(cert).map_err(|e| Error::Config(e.to_string()))?;
-    }
+    let (_, ignored) = roots.add_parsable_certificates(cert_result.certs);
     if roots.is_empty() {
         let details = cert_result
             .errors
             .first()
             .map(ToString::to_string)
-            .unwrap_or_else(|| "the platform returned no certificates".to_owned());
+            .unwrap_or_else(|| "the platform returned no usable certificates".to_owned());
         return Err(Error::Config(format!(
             "no usable native root certificates: {details}"
         )));
     }
-    if !cert_result.errors.is_empty() {
+    if ignored > 0 || !cert_result.errors.is_empty() {
         tracing::warn!(
             errors = cert_result.errors.len(),
+            ignored,
             "some native root certificates could not be loaded"
         );
     }
