@@ -41,3 +41,7 @@ Peers negotiate `muxtls/1` through TLS ALPN. The `muxtls-proto` crate provides
 the transport-independent codec. The [wire specification](https://github.com/foctal/muxtls/blob/main/muxtls-proto/PROTOCOL.md)
 defines framing and stream lifecycle. See also the [flow-control rules](https://github.com/foctal/muxtls/blob/main/muxtls-proto/FLOW_CONTROL.md)
 and [conformance vectors](https://github.com/foctal/muxtls/blob/main/muxtls-proto/test-vectors/v1.json).
+
+## License
+
+Licensed under either the [MIT license](https://github.com/foctal/muxtls/blob/main/LICENSE-MIT) or the [Apache License, Version 2.0](https://github.com/foctal/muxtls/blob/main/LICENSE-APACHE), at your option.
