@@ -63,10 +63,12 @@ impl Limits {
                 format!("must be at least {}", Self::MIN_FRAME_SIZE),
             ));
         }
-        if self.max_frame_size > u32::MAX as usize {
+        // The codec buffers a complete record including its length prefix.
+        let maximum = (u32::MAX as usize).min(isize::MAX as usize - 4);
+        if self.max_frame_size > maximum {
             return Err(invalid(
                 "max_frame_size",
-                format!("must be at most {}", u32::MAX),
+                format!("must be at most {maximum}"),
             ));
         }
 
@@ -163,6 +165,24 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Limits::default().validate().expect("default limits");
+    }
+
+    #[test]
+    fn frame_limit_fits_the_record_buffer_and_length_prefix() {
+        let maximum = (u32::MAX as usize).min(isize::MAX as usize - 4);
+        let mut limits = Limits {
+            max_frame_size: maximum,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        limits.max_frame_size += 1;
+        assert!(matches!(
+            limits.validate(),
+            Err(Error::InvalidLimit {
+                field: "max_frame_size",
+                ..
+            })
+        ));
     }
 
     #[test]
