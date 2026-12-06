@@ -15,11 +15,19 @@ async fn main() -> muxtls::Result<()> {
     println!("echo server listening on {}", endpoint.local_addr()?);
 
     loop {
-        let connection = endpoint.accept().await?;
+        let connection = match endpoint.accept().await {
+            Ok(connection) => connection,
+            Err(err @ (muxtls::Error::TlsHandshake(_) | muxtls::Error::Timeout(_))) => {
+                error!(%err, "TLS handshake failed");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         tokio::spawn(async move {
             loop {
                 let (send, recv) = match connection.accept_bi().await {
                     Ok(stream) => stream,
+                    Err(muxtls::Error::ConnectionClosed) => break,
                     Err(err) => {
                         error!(%err, "accept_bi failed");
                         break;
