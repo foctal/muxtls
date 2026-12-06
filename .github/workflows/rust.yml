@@ -30,6 +30,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace --all-features
