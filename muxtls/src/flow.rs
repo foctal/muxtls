@@ -23,14 +23,17 @@ impl ReceiveWindow {
     }
 
     pub(crate) fn receive(&self, size: usize) -> Result<()> {
-        self.received
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value
-                    .checked_add(size as u64)
-                    .filter(|next| *next <= self.advertised.load(Ordering::Acquire))
-            })
-            .map(|_| ())
-            .map_err(|_| Error::Protocol("peer exceeded advertised receive credit".to_owned()))
+        // Only the connection reader advances this offset.
+        let next = self
+            .received
+            .load(Ordering::Acquire)
+            .checked_add(size as u64)
+            .filter(|next| *next <= self.advertised.load(Ordering::Acquire))
+            .ok_or_else(|| Error::Protocol("peer exceeded advertised receive credit".to_owned()))?;
+        // Order the reader and consumer checks so they cannot both miss the
+        // transition to exhausted credit with newly available capacity.
+        self.received.store(next, Ordering::SeqCst);
+        Ok(())
     }
 
     pub(crate) fn consume(&self, size: usize) -> bool {
@@ -38,35 +41,32 @@ impl ReceiveWindow {
         if size == 0 {
             return false;
         }
-        self.consumed.fetch_add(size as u64, Ordering::AcqRel);
+        self.consumed.fetch_add(size as u64, Ordering::SeqCst);
         self.needs_update()
     }
 
     pub(crate) fn needs_update(&self) -> bool {
+        self.pending_update().is_some()
+    }
+
+    fn pending_update(&self) -> Option<u64> {
         let next = self
             .consumed
-            .load(Ordering::Acquire)
+            .load(Ordering::SeqCst)
             .saturating_add(self.window)
             .min(VarInt::MAX);
         let old = self.advertised.load(Ordering::Acquire);
-        next > old
+        (next > old
             && (next - old >= self.window.div_ceil(2)
-                || self.received.load(Ordering::Acquire) == old
-                || next == VarInt::MAX)
+                || self.received.load(Ordering::SeqCst) == old
+                || next == VarInt::MAX))
+            .then_some(next)
     }
 
     pub(crate) fn update(&self) -> Option<VarInt> {
-        let next = self
-            .consumed
-            .load(Ordering::Acquire)
-            .saturating_add(self.window)
-            .min(VarInt::MAX);
-        if self.needs_update() {
-            self.advertised.store(next, Ordering::Release);
-            Some(VarInt::from_u64(next).expect("bounded credit"))
-        } else {
-            None
-        }
+        let next = self.pending_update()?;
+        self.advertised.store(next, Ordering::Release);
+        Some(VarInt::from_u64(next).expect("bounded credit"))
     }
 }
 

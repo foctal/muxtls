@@ -131,15 +131,16 @@ impl Endpoint {
         let handshake_timeout = self.handshake_timeout;
         let keepalive_interval = self.keepalive_interval;
         let idle_timeout = self.idle_timeout;
-        let server_name = server_name.to_owned();
+        let server_name = ClientConfig::server_name(server_name);
         let fut = async move {
+            let server_name = server_name?;
             let tls = tokio::time::timeout(handshake_timeout, async {
                 let tcp = TcpStream::connect(addr).await?;
                 tcp.set_nodelay(true)?;
 
                 let connector = TlsConnector::from(cfg.inner.clone());
                 connector
-                    .connect(ClientConfig::server_name(&server_name)?, tcp)
+                    .connect(server_name, tcp)
                     .await
                     .map_err(|e| Error::TlsHandshake(e.to_string()))
             })

@@ -504,7 +504,7 @@ async fn tiny_peer_frames_coalesce_without_unbounded_queue_metadata() {
             .await
             .unwrap();
     }
-    assert_eq!(recv.state.inbound.lock().await.chunks.len(), 1);
+    assert_eq!(recv.state.inbound.lock().unwrap().chunks.len(), 1);
     assert_eq!(
         recv.read_chunk().await.unwrap().unwrap(),
         Bytes::from(vec![b'x'; 1000])
@@ -569,4 +569,111 @@ async fn graceful_peer_close_preserves_unread_data_and_fin() {
         b"accepted before close"
     );
     assert!(recv.read_chunk().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn queued_controls_cannot_let_data_overtake_open() {
+    let (io, _peer) = tokio::io::duplex(128);
+    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let writer = &conn.shared.writer;
+    let mut queues = writer.queues.lock().await;
+    queues.peer_settings = true;
+    queues.peer_limit = 64;
+    queues.peer_initial_stream_limit = 64;
+    drop(queues);
+
+    writer.enqueue_control(Frame::Ping).await;
+    let (send, _recv) = conn.open_bi().await.unwrap();
+    send.write_chunk(Bytes::from_static(b"data")).await.unwrap();
+
+    assert!(matches!(
+        writer.next_frame().await,
+        Some(Frame::Settings { .. })
+    ));
+    assert_eq!(writer.next_frame().await, Some(Frame::Ping));
+    assert!(matches!(
+        writer.next_frame().await,
+        Some(Frame::OpenStream { .. })
+    ));
+    assert!(matches!(
+        writer.next_frame().await,
+        Some(Frame::Stream { .. })
+    ));
+}
+
+#[tokio::test]
+async fn dropping_retired_receiver_returns_credit_with_send_handle_alive() {
+    let (a, b) = pair();
+    let (send, _recv) = a.open_bi().await.unwrap();
+    let (reply, recv) = b.accept_bi().await.unwrap();
+    reply.finish().await.unwrap();
+    send.write_chunk(Bytes::from_static(b"unread"))
+        .await
+        .unwrap();
+    send.finish().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while b.shared.streams.lock().await.contains_key(&reply.id()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(b.shared.inbound_conn_bytes.available_permits(), 90);
+    drop(recv);
+    assert_eq!(b.shared.inbound_conn_bytes.available_permits(), 96);
+    drop(reply);
+}
+
+#[tokio::test]
+async fn idle_peer_receives_settings_then_diagnostic_close() {
+    let (io, peer) = tokio::io::duplex(128);
+    let conn = Connection::new(
+        io,
+        limits(),
+        true,
+        None,
+        None,
+        Some(Duration::from_millis(10)),
+    )
+    .unwrap();
+    let mut records = Framed::new(peer, LengthDelimitedCodec::new());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut first = records.next().await.unwrap().unwrap().freeze();
+        assert!(matches!(Frame::decode(&mut first).unwrap(), Frame::Settings { .. }));
+        let mut last = records.next().await.unwrap().unwrap().freeze();
+        assert!(matches!(Frame::decode(&mut last).unwrap(), Frame::ConnectionClose { error_code, .. } if error_code.into_inner() == 1));
+        conn.wait_closed().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_cancellation_during_close_allows_other_streams_to_drain() {
+    let (a, b) = pair();
+    let (stalled, _recv) = a.open_bi().await.unwrap();
+    let (_send, discard) = b.accept_bi().await.unwrap();
+    let (active, _recv) = a.open_bi().await.unwrap();
+    let (_send, mut read) = b.accept_bi().await.unwrap();
+    stalled.write_chunk(Bytes::from(vec![0; 48])).await.unwrap();
+    active.write_chunk(Bytes::from(vec![1; 48])).await.unwrap();
+    active.finish().await.unwrap();
+    until(|| {
+        discard
+            .state
+            .receive_window
+            .received
+            .load(Ordering::Acquire)
+            == 32
+    })
+    .await;
+    a.close("done").await.unwrap();
+    drop(discard);
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), read.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, vec![1; 48]);
+    tokio::join!(a.wait_closed(), b.wait_closed());
 }

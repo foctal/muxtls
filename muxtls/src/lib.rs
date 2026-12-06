@@ -2,18 +2,9 @@
 
 //! `muxtls` provides multiplexed bidirectional streams over TLS/TCP.
 //!
-//! The crate offers a small async transport API:
-//!
-//! - [`Endpoint`] for client and server setup
-//! - [`Connecting`] future for client handshakes
-//! - [`Connection`] for opening and accepting streams
-//! - [`SendStream`] and [`RecvStream`] for per-stream I/O
-//!
-//! Wire protocol primitives live in the `muxtls-proto`.
-//!
-//! # Design scope
-//!
-//! `muxtls` intentionally focuses on TLS/TCP transport semantics.
+//! Use [`Endpoint`] to connect or accept, then [`Connection::open_bi`] or
+//! [`Connection::accept_bi`] to obtain independent send and receive halves.
+//! Keep a connection handle alive until its streams have finished.
 //!
 //! # Example
 //!

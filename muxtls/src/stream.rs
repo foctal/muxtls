@@ -14,11 +14,10 @@ type ReadFuture = Pin<Box<dyn Future<Output = Result<Option<InboundChunk>>> + Se
 
 /// Writable half of a bidirectional stream.
 ///
-/// `AsyncWrite` buffers at most one frame per handle. Flush before dropping
-/// the handle to deliver accepted bytes. A stream direction selects either
-/// chunk operations or AsyncWrite on first use; mixing these APIs returns an
-/// error. Stream halves have unique ownership and cannot be cloned. Use AsyncWrite::poll_shutdown for FIN
-/// after AsyncWrite, and `finish` after chunk writes.
+/// Use either chunk writes with [`Self::finish`] or [`AsyncWrite`] with
+/// [`shutdown`](tokio::io::AsyncWriteExt::shutdown). Mixing the two APIs returns
+/// an error. Flushing moves buffered bytes into the connection queue. Dropping
+/// an unfinished stream can discard queued bytes and resets the send direction.
 pub struct SendStream {
     pub(crate) stream_id: u64,
     pub(crate) state: std::sync::Arc<StreamState>,
@@ -39,7 +38,6 @@ pub struct RecvStream {
     pub(crate) shared: std::sync::Arc<ConnectionShared>,
     read_fut: Option<ReadFuture>,
     read_buf: Option<InboundChunk>,
-    read_pos: usize,
     eof: bool,
 }
 
@@ -49,7 +47,6 @@ impl SendStream {
         state: std::sync::Arc<StreamState>,
         shared: std::sync::Arc<ConnectionShared>,
     ) -> Self {
-        state.add_send_handle();
         Self {
             stream_id,
             state,
@@ -109,14 +106,12 @@ impl RecvStream {
         state: std::sync::Arc<StreamState>,
         shared: std::sync::Arc<ConnectionShared>,
     ) -> Self {
-        state.add_recv_handle();
         Self {
             stream_id,
             state,
             shared,
             read_fut: None,
             read_buf: None,
-            read_pos: 0,
             eof: false,
         }
     }
@@ -140,23 +135,20 @@ impl RecvStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        if self.state.release_send_handle() {
-            self.state
-                .send_dropped
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.shared.drop_notify.notify_one();
-        }
+        self.state
+            .send_dropped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.shared.drop_notify.notify_one();
     }
 }
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
-        if self.state.release_recv_handle() {
-            self.state
-                .recv_dropped
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.shared.drop_notify.notify_one();
-        }
+        self.state.discard_inbound();
+        self.state
+            .recv_dropped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.shared.drop_notify.notify_one();
     }
 }
 
@@ -329,7 +321,6 @@ impl AsyncRead for RecvStream {
                 Poll::Ready(Ok(Some(chunk))) => {
                     this.read_fut = None;
                     this.read_buf = Some(chunk);
-                    this.read_pos = 0;
                 }
                 Poll::Ready(Ok(None)) => {
                     this.read_fut = None;

@@ -33,12 +33,12 @@ pub enum Frame {
     Stream {
         /// Stream identifier.
         stream_id: VarInt,
-        /// Whether this frame closes the peer's send side.
+        /// Whether this frame finishes the sender's direction.
         fin: bool,
         /// Application payload.
         payload: Bytes,
     },
-    /// Abruptly closes a stream.
+    /// Abruptly closes the sender's direction of a stream.
     ResetStream {
         /// Stream identifier.
         stream_id: VarInt,

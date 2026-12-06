@@ -87,7 +87,7 @@ pub(crate) struct ConnectionShared {
 }
 
 pub(crate) struct StreamState {
-    inbound: Mutex<InboundState>,
+    inbound: std::sync::Mutex<InboundState>,
     receive_window: Arc<ReceiveWindow>,
     peer_limit: AtomicU64,
     sent: AtomicU64,
@@ -105,10 +105,8 @@ pub(crate) struct StreamState {
     reset_queued: AtomicBool,
     recv_terminal: AtomicBool,
     recv_discarded: AtomicBool,
-    send_handles: AtomicUsize,
     pub(crate) send_mode: AtomicUsize,
     pub(crate) recv_mode: AtomicUsize,
-    recv_handles: AtomicUsize,
     open_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
@@ -210,6 +208,7 @@ struct WriterQueues {
     close_frame: Option<Frame>,
     graceful_close: bool,
     closing: bool,
+    next_local_open: u64,
     peer_settings: bool,
     peer_max_frame: usize,
     peer_initial_stream_limit: u64,
@@ -248,6 +247,7 @@ impl Connection {
         let writer = Arc::new(WriterState::new(
             limits.max_control_frames,
             receive_window.clone(),
+            local_parity,
         ));
         {
             let mut queues = writer.queues.try_lock().expect("new queue");
@@ -307,15 +307,16 @@ impl Connection {
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
         self.shared.ensure_open()?;
         let _open_guard = self.shared.open_lock.lock().await;
-        self.shared.ensure_open()?;
 
-        let permit = self
-            .shared
-            .open_streams
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::ConnectionClosed)?;
+        let permit = {
+            let closed = self.shared.close_notify.notified();
+            self.shared.ensure_open()?;
+            tokio::select! {
+                permit = self.shared.open_streams.clone().acquire_owned() =>
+                    permit.map_err(|_| Error::ConnectionClosed)?,
+                () = closed => return Err(Error::ConnectionClosed),
+            }
+        };
 
         // Acquire every fallible/async resource before assigning an ID. Once
         // assigned, publish state and OPEN atomically without a cancellation point.
@@ -361,6 +362,8 @@ impl Connection {
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
         loop {
             let incoming = self.shared.incoming_notify.notified();
+            tokio::pin!(incoming);
+            incoming.as_mut().enable();
             let closed = self.shared.close_notify.notified();
             self.shared.ensure_open()?;
             if let Some((stream_id, state)) = self.shared.incoming_streams.lock().await.pop_front()
@@ -377,7 +380,8 @@ impl Connection {
         }
     }
 
-    /// Sends a connection close frame and shuts down the connection.
+    /// Starts graceful shutdown. Queued writes drain until the configured deadline.
+    /// Use [`Self::wait_closed`] to wait for transport release.
     pub async fn close(&self, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
         self.shared.validate_close_reason(0, &reason)?;
@@ -612,6 +616,16 @@ impl ConnectionShared {
         error_code: u64,
     ) -> Result<()> {
         self.ensure_open()?;
+        self.queue_reset(stream_id, state, error_code, false).await
+    }
+
+    async fn queue_reset(
+        &self,
+        stream_id: u64,
+        state: &StreamState,
+        error_code: u64,
+        peer_requested: bool,
+    ) -> Result<()> {
         let proto_stream_id =
             VarInt::from_u64(stream_id).map_err(|e| Error::Protocol(e.to_string()))?;
         let error_code = ProtoErrorCode::from_u64(error_code)?;
@@ -621,7 +635,10 @@ impl ConnectionShared {
         {
             return Ok(());
         }
-        if queues.closing || queues.control.len() >= self.writer.max_control_frames {
+        if queues.closing && !(peer_requested && queues.graceful_close) {
+            return Err(Error::ConnectionClosed);
+        }
+        if queues.control.len() >= self.writer.max_control_frames {
             return Err(Error::ConnectionClosed);
         }
         state.reset_queued.store(true, Ordering::Release);
@@ -655,7 +672,6 @@ impl ConnectionShared {
         stream_id: u64,
         state: &Arc<StreamState>,
     ) {
-        state.discard_inbound().await;
         if !state.recv_terminal.load(Ordering::Acquire)
             && !self.closed.load(Ordering::Acquire)
             && !self
@@ -688,13 +704,14 @@ impl ConnectionShared {
         if error_code != 0 {
             queues.by_stream.clear();
             queues.ready.clear();
-            queues.control.clear();
+            queues
+                .control
+                .retain(|frame| matches!(frame, Frame::Settings { .. }));
         }
         queues.close_frame = Some(frame);
         queues.graceful_close = error_code == 0;
         queues.closing = true;
         drop(queues);
-        self.open_streams.close();
         self.outbound_conn_bytes.close();
         self.outbound_frames.close();
         self.close_notify.notify_waiters();
@@ -777,11 +794,11 @@ impl ConnectionShared {
         }
 
         if !payload.is_empty() {
-            state.push_inbound(self, payload).await?;
+            state.push_inbound(self, payload)?;
         }
 
         if fin {
-            state.mark_recv_terminal().await;
+            state.mark_recv_terminal();
             self.try_retire_stream(stream_id).await;
         }
 
@@ -799,8 +816,8 @@ impl ConnectionShared {
 
         ensure_peer_send_open(&state, stream_id, "reset")?;
 
-        state.mark_reset(error_code).await;
-        state.mark_recv_terminal().await;
+        state.mark_reset(error_code);
+        state.mark_recv_terminal();
         self.try_retire_stream(stream_id).await;
         Ok(())
     }
@@ -928,7 +945,7 @@ impl ConnectionShared {
             std::mem::take(&mut *streams)
         };
         for (_, stream) in streams {
-            stream.mark_connection_closed().await;
+            stream.mark_connection_closed();
         }
     }
 
@@ -946,7 +963,11 @@ impl ConnectionShared {
 }
 
 impl WriterState {
-    fn new(max_control_frames: usize, receive_window: Arc<ReceiveWindow>) -> Self {
+    fn new(
+        max_control_frames: usize,
+        receive_window: Arc<ReceiveWindow>,
+        local_parity: u64,
+    ) -> Self {
         Self {
             max_control_frames,
             receive_window,
@@ -957,6 +978,7 @@ impl WriterState {
                 close_frame: None,
                 graceful_close: false,
                 closing: false,
+                next_local_open: local_parity,
                 peer_settings: false,
                 peer_max_frame: Limits::MIN_FRAME_SIZE,
                 peer_initial_stream_limit: 0,
@@ -1025,7 +1047,10 @@ impl WriterState {
             let notified = self.notify.notified();
             let mut queues = self.queues.lock().await;
             if queues.closing && !queues.graceful_close {
-                return take_close_frame(&mut queues);
+                return queues
+                    .control
+                    .pop_front()
+                    .or_else(|| take_close_frame(&mut queues));
             }
             // SETTINGS and OPEN must precede dependent traffic. Alternate other
             // control work with one eligible data frame to avoid starvation.
@@ -1035,6 +1060,9 @@ impl WriterState {
             );
             if queues.control_turn || urgent {
                 if let Some(frame) = queues.control.pop_front() {
+                    if let Frame::OpenStream { stream_id } = &frame {
+                        queues.next_local_open = stream_id.into_inner() + 2;
+                    }
                     queues.control_turn = false;
                     return Some(frame);
                 }
@@ -1068,6 +1096,10 @@ impl WriterState {
             let settings = queues.peer_settings;
             for _ in 0..queues.ready.len() {
                 let id = queues.ready.pop_front().expect("ready stream");
+                if id % 2 == queues.next_local_open % 2 && id >= queues.next_local_open {
+                    queues.ready.push_back(id);
+                    continue;
+                }
                 let q = queues.by_stream.get_mut(&id).expect("ready queue");
                 let chunk = q.front_mut().expect("nonempty queue");
                 let sent = chunk.state.sent.load(Ordering::Acquire);
@@ -1157,7 +1189,7 @@ impl StreamState {
             receive_window: Arc::new(ReceiveWindow::new(max_inbound_stream_bytes)),
             peer_limit: AtomicU64::new(0),
             sent: AtomicU64::new(0),
-            inbound: Mutex::new(InboundState {
+            inbound: std::sync::Mutex::new(InboundState {
                 chunks: VecDeque::new(),
                 reset_error: None,
                 fin_received: false,
@@ -1177,49 +1209,13 @@ impl StreamState {
             reset_queued: AtomicBool::new(false),
             recv_terminal: AtomicBool::new(false),
             recv_discarded: AtomicBool::new(false),
-            send_handles: AtomicUsize::new(0),
             send_mode: AtomicUsize::new(0),
             recv_mode: AtomicUsize::new(0),
-            recv_handles: AtomicUsize::new(0),
             open_permit: Mutex::new(Some(permit)),
         }
     }
 
-    pub(crate) fn add_send_handle(&self) {
-        self.send_handles.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn add_recv_handle(&self) {
-        self.recv_handles.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn release_send_handle(&self) -> bool {
-        self.release_handle(&self.send_handles)
-    }
-
-    pub(crate) fn release_recv_handle(&self) -> bool {
-        self.release_handle(&self.recv_handles)
-    }
-
-    fn release_handle(&self, counter: &AtomicUsize) -> bool {
-        let mut current = counter.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return false;
-            }
-            match counter.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return current == 1,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    async fn push_inbound(
+    fn push_inbound(
         self: &Arc<Self>,
         shared: &Arc<ConnectionShared>,
         payload: Bytes,
@@ -1262,7 +1258,7 @@ impl StreamState {
             )
         };
 
-        let mut inbound = self.inbound.lock().await;
+        let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         if self.recv_discarded.load(Ordering::Acquire) {
             drop(conn_permit);
             drop(stream_permit);
@@ -1313,24 +1309,24 @@ impl StreamState {
         Ok(())
     }
 
-    async fn mark_reset(&self, error_code: u64) {
-        let mut inbound = self.inbound.lock().await;
+    fn mark_reset(&self, error_code: u64) {
+        let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         inbound.reset_error = Some(error_code);
         inbound.chunks.clear();
         drop(inbound);
         self.inbound_notify.notify_waiters();
     }
 
-    async fn mark_recv_terminal(&self) {
-        let mut inbound = self.inbound.lock().await;
+    fn mark_recv_terminal(&self) {
+        let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         inbound.fin_received = true;
         drop(inbound);
         self.recv_terminal.store(true, Ordering::Release);
         self.inbound_notify.notify_waiters();
     }
 
-    async fn mark_connection_closed(&self) {
-        let mut inbound = self.inbound.lock().await;
+    fn mark_connection_closed(&self) {
+        let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         // The application still owns its receive handle. Preserve already
         // accepted bytes and FIN even if the peer closes before it reads them.
         inbound.connection_closed = true;
@@ -1346,9 +1342,9 @@ impl StreamState {
         *permit = None;
     }
 
-    async fn discard_inbound(&self) {
+    pub(crate) fn discard_inbound(&self) {
         self.recv_discarded.store(true, Ordering::Release);
-        let mut inbound = self.inbound.lock().await;
+        let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         inbound.chunks.clear();
         drop(inbound);
     }
@@ -1356,36 +1352,41 @@ impl StreamState {
     pub(crate) async fn read_chunk(&self) -> Result<Option<InboundChunk>> {
         loop {
             let notified = self.inbound_notify.notified();
-            let mut inbound = self.inbound.lock().await;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
 
-            if let Some(error_code) = inbound.reset_error {
-                return Err(Error::StreamReset(error_code));
-            }
+                if let Some(error_code) = inbound.reset_error {
+                    return Err(Error::StreamReset(error_code));
+                }
 
-            if let Some(chunk) = inbound.chunks.pop_front() {
-                return Ok(Some(chunk));
-            }
+                if let Some(chunk) = inbound.chunks.pop_front() {
+                    return Ok(Some(chunk));
+                }
 
-            if inbound.fin_received || self.recv_terminal.load(Ordering::Acquire) {
-                inbound.fin_received = true;
-                return Ok(None);
-            }
+                if inbound.fin_received || self.recv_terminal.load(Ordering::Acquire) {
+                    inbound.fin_received = true;
+                    return Ok(None);
+                }
 
-            if inbound.connection_closed {
-                return Err(Error::ConnectionClosed);
+                if inbound.connection_closed {
+                    return Err(Error::ConnectionClosed);
+                }
             }
-            drop(inbound);
             notified.await;
         }
     }
 }
 
 fn take_stream_id(next_stream_id: &AtomicU64) -> Result<u64> {
-    next_stream_id
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
-            (id <= VarInt::MAX).then_some(id + 2)
-        })
-        .map_err(|_| Error::StreamIdExhausted)
+    // The caller holds open_lock while assigning and publishing a local ID.
+    let id = next_stream_id.load(Ordering::Acquire);
+    if id > VarInt::MAX {
+        return Err(Error::StreamIdExhausted);
+    }
+    next_stream_id.store(id + 2, Ordering::Release);
+    Ok(id)
 }
 
 fn ensure_peer_send_open(state: &StreamState, stream_id: u64, frame: &str) -> Result<()> {
@@ -1489,17 +1490,17 @@ fn spawn_connection_tasks(
                 () = reader_shared.wait_terminated() => break,
                 item = async {
                     match idle_timeout {
-                        Some(timeout) => match tokio::time::timeout(timeout, source.next()).await {
-                            Ok(item) => item,
-                            Err(_) => {
-                                warn!(?timeout, "connection idle timeout elapsed");
-                                let _ = reader_shared.initiate_close(1, "connection idle timeout elapsed".to_owned()).await;
-                                None
-                            }
-                        },
-                        None => source.next().await,
+                        Some(timeout) => tokio::time::timeout(timeout, source.next()).await,
+                        None => Ok(source.next().await),
                     }
                 } => item,
+            };
+            let Ok(item) = item else {
+                warn!(?idle_timeout, "connection idle timeout elapsed");
+                let _ = reader_shared
+                    .initiate_close(1, "connection idle timeout elapsed".to_owned())
+                    .await;
+                return;
             };
             let Some(item) = item else {
                 break;
@@ -1516,7 +1517,7 @@ fn spawn_connection_tasks(
                             let _ = reader_shared
                                 .initiate_close(1, format!("protocol/runtime error: {error}"))
                                 .await;
-                            break;
+                            return;
                         }
                     }
                 }
@@ -1732,7 +1733,7 @@ async fn handle_incoming_frame(shared: Arc<ConnectionShared>, bytes: BytesMut) -
             let id = stream_id.into_inner();
             let state = shared.streams.lock().await.get(&id).cloned();
             if let Some(state) = state {
-                shared.reset_stream(id, &state, 0).await?;
+                shared.queue_reset(id, &state, 0, true).await?;
             } else {
                 let next = if id % 2 == shared.local_parity {
                     &shared.next_local_stream_id
@@ -1898,8 +1899,11 @@ mod tests {
     }
     #[tokio::test]
     async fn control_queue_is_bounded_even_when_the_writer_cannot_progress() {
-        let writer =
-            super::WriterState::new(2, std::sync::Arc::new(crate::flow::ReceiveWindow::new(32)));
+        let writer = super::WriterState::new(
+            2,
+            std::sync::Arc::new(crate::flow::ReceiveWindow::new(32)),
+            0,
+        );
         assert!(
             writer
                 .enqueue_control(muxtls_proto::Frame::OpenStream {
