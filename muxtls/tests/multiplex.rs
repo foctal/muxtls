@@ -96,7 +96,10 @@ async fn multiplexed_streams_are_isolated_and_ordered() {
     }
 
     conn.close("done").await.expect("close connection");
-    let _ = timeout(Duration::from_secs(2), server_task).await;
+    timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -121,7 +124,8 @@ async fn oversized_frame_is_rejected() {
     let addr = server.local_addr().expect("server local addr");
 
     let server_task = tokio::spawn(async move {
-        let _ = server.accept().await;
+        let connection = server.accept().await.expect("accept");
+        connection.wait_closed().await;
     });
 
     let client =
@@ -139,14 +143,13 @@ async fn oversized_frame_is_rejected() {
         .await
         .expect_err("oversized chunk must fail");
 
-    let message = err.to_string();
-    assert!(
-        message.contains("payload size") || message.contains("limit"),
-        "unexpected error message: {message}"
-    );
+    assert!(matches!(err, muxtls::Error::LimitExceeded(_)));
 
-    let _ = conn.close("done").await;
-    let _ = timeout(Duration::from_secs(2), server_task).await;
+    conn.close("done").await.expect("close");
+    timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -595,4 +598,23 @@ async fn mutual_tls_rejects_clients_without_certificates() {
         server_result.is_err(),
         "server must reject anonymous clients"
     );
+}
+
+#[cfg(feature = "platform-verifier")]
+#[tokio::test]
+async fn platform_verifier_rejects_untrusted_local_identity() {
+    let (config, _) = ServerConfig::self_signed_for_localhost().unwrap();
+    let endpoint = Endpoint::server("127.0.0.1:0", config).await.unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let client = Endpoint::client(ClientConfig::with_platform_verifier().unwrap());
+    let (server, client) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            endpoint.accept(),
+            client.connect(address, "localhost").unwrap()
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(client, Err(muxtls::Error::TlsHandshake(_))));
+    assert!(server.is_err());
 }
