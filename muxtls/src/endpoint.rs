@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, instrument};
 
-use crate::config::{ALPN_PROTOCOL, ClientConfig, ServerConfig};
+use crate::config::{ClientConfig, ServerConfig};
 use crate::connection::Connection;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -146,9 +146,9 @@ impl Endpoint {
             })
             .await
             .map_err(|_| Error::Timeout("connection establishment"))??;
-            if tls.get_ref().1.alpn_protocol() != Some(ALPN_PROTOCOL) {
+            if tls.get_ref().1.alpn_protocol() != Some(cfg.inner.alpn_protocols[0].as_slice()) {
                 return Err(Error::TlsHandshake(
-                    "peer did not negotiate the required muxtls/1 ALPN".to_owned(),
+                    "peer did not negotiate the required ALPN".to_owned(),
                 ));
             }
 
@@ -191,9 +191,9 @@ impl Endpoint {
             .await
             .map_err(|_| Error::Timeout("TLS handshake"))?
             .map_err(|e| Error::TlsHandshake(e.to_string()))?;
-        if tls.get_ref().1.alpn_protocol() != Some(ALPN_PROTOCOL) {
+        if tls.get_ref().1.alpn_protocol() != Some(config.inner.alpn_protocols[0].as_slice()) {
             return Err(Error::TlsHandshake(
-                "peer did not negotiate the required muxtls/1 ALPN".to_owned(),
+                "peer did not negotiate the required ALPN".to_owned(),
             ));
         }
 

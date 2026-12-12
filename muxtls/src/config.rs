@@ -30,6 +30,17 @@ pub struct ServerConfig {
 }
 
 impl ClientConfig {
+    /// Uses explicit rustls settings and requires the sole configured ALPN on every connection.
+    /// The caller is responsible for certificate verification and session policy.
+    pub fn from_rustls(config: rustls::ClientConfig) -> Result<Self> {
+        if !matches!(config.alpn_protocols.as_slice(), [p] if (1..=255).contains(&p.len())) {
+            return Err(Error::Config("exactly one valid ALPN is required".into()));
+        }
+        Ok(Self {
+            inner: Arc::new(config),
+        })
+    }
+
     /// Builds a client config from native platform root certificates.
     pub fn with_native_roots() -> Result<Self> {
         let roots = native_roots()?;
@@ -163,6 +174,17 @@ impl ClientConfig {
 }
 
 impl ServerConfig {
+    /// Uses explicit rustls settings and requires the sole configured ALPN on every connection.
+    /// The caller is responsible for certificate verification and session policy.
+    pub fn from_rustls(config: rustls::ServerConfig) -> Result<Self> {
+        if !matches!(config.alpn_protocols.as_slice(), [p] if (1..=255).contains(&p.len())) {
+            return Err(Error::Config("exactly one valid ALPN is required".into()));
+        }
+        Ok(Self {
+            inner: Arc::new(config),
+        })
+    }
+
     /// Loads a server certificate chain and private key from PEM files.
     pub fn from_pem_files(cert_path: impl AsRef<Path>, key_path: impl AsRef<Path>) -> Result<Self> {
         let mut cert_reader = BufReader::new(File::open(cert_path)?);
