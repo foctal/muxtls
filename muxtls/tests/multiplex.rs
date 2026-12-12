@@ -618,3 +618,34 @@ async fn platform_verifier_rejects_untrusted_local_identity() {
     assert!(matches!(client, Err(muxtls::Error::TlsHandshake(_))));
     assert!(server.is_err());
 }
+
+#[tokio::test]
+async fn application_alpn_is_explicit_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
+    let (server, cert) = ServerConfig::self_signed_for_localhost()?;
+    let server = Endpoint::server("127.0.0.1:0", server).await?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert)?;
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    for invalid in [
+        vec![],
+        vec![vec![]],
+        vec![vec![1; 256]],
+        vec![vec![1], vec![2]],
+    ] {
+        tls.alpn_protocols = invalid;
+        assert!(ClientConfig::from_rustls(tls.clone()).is_err());
+    }
+    tls.alpn_protocols = vec![b"app/1".to_vec()];
+    let client = Endpoint::client(ClientConfig::from_rustls(tls)?);
+    let (a, b) = tokio::join!(
+        client.connect(server.local_addr()?, "localhost")?,
+        server.accept()
+    );
+    assert!(a.is_err() && b.is_err());
+    Ok(())
+}
