@@ -2,19 +2,38 @@ use crate::flow::ReceiveWindow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::StreamExt;
 use muxtls_proto::{ErrorCode as ProtoErrorCode, Frame, VarInt};
 use rustls::pki_types::CertificateDer;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 use tracing::{debug, info, instrument, warn};
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::stream::{RecvStream, SendStream};
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectionTimers {
+    pub(crate) settings_timeout: Duration,
+    pub(crate) keepalive_interval: Option<Duration>,
+    pub(crate) idle_timeout: Option<Duration>,
+}
+
+impl Default for ConnectionTimers {
+    fn default() -> Self {
+        Self {
+            settings_timeout: Duration::from_secs(10),
+            keepalive_interval: None,
+            idle_timeout: None,
+        }
+    }
+}
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite {}
 impl<T> IoStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite {}
@@ -92,6 +111,7 @@ pub(crate) struct StreamState {
     peer_limit: AtomicU64,
     sent: AtomicU64,
     inbound_notify: Notify,
+    read_waker: futures_util::task::AtomicWaker,
     inbound_stream_bytes: Arc<Semaphore>,
     outbound_stream_bytes: Arc<Semaphore>,
     outbound_stream_frames: Arc<Semaphore>,
@@ -103,7 +123,7 @@ pub(crate) struct StreamState {
     send_complete: AtomicBool,
     send_dispatched: AtomicBool,
     reset_queued: AtomicBool,
-    recv_terminal: AtomicBool,
+    pub(crate) recv_terminal: AtomicBool,
     recv_discarded: AtomicBool,
     pub(crate) send_mode: AtomicUsize,
     pub(crate) recv_mode: AtomicUsize,
@@ -122,8 +142,8 @@ pub(crate) struct InboundChunk {
     connection_window: Arc<ReceiveWindow>,
     stream_window: Arc<ReceiveWindow>,
     writer: Weak<WriterState>,
-    _conn_permit: Option<OwnedSemaphorePermit>,
-    _stream_permit: Option<OwnedSemaphorePermit>,
+    conn_permit: Option<OwnedSemaphorePermit>,
+    stream_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Small peer frames share a bounded page, avoiding one metadata allocation
@@ -163,19 +183,24 @@ impl ReceiveBuffer {
 
 impl InboundChunk {
     pub(crate) fn consume(&mut self, count: usize) {
-        drop(
-            self._conn_permit
-                .as_mut()
-                .and_then(|permit| permit.split(count)),
-        );
-        drop(
-            self._stream_permit
-                .as_mut()
-                .and_then(|permit| permit.split(count)),
-        );
-        let update = self.connection_window.consume(count) | self.stream_window.consume(count);
-        if update && let Some(writer) = self.writer.upgrade() {
-            writer.notify.notify_one();
+        if count == 0 {
+            return;
+        }
+        for slot in [&mut self.conn_permit, &mut self.stream_permit] {
+            if let Some(permit) = slot {
+                if permit.num_permits() == count {
+                    *slot = None;
+                } else {
+                    drop(permit.split(count));
+                }
+            }
+        }
+        let connection = self.connection_window.consume(count);
+        let stream = self.stream_window.consume(count);
+        if (connection || stream)
+            && let Some(writer) = self.writer.upgrade()
+        {
+            writer.request_credit_update(stream);
         }
     }
     pub(crate) fn into_bytes(mut self) -> Bytes {
@@ -220,6 +245,7 @@ struct WriterQueues {
 
 pub(crate) struct WriterState {
     max_control_frames: usize,
+    stream_credit_pending: AtomicBool,
     queues: Mutex<WriterQueues>,
     notify: Notify,
     receive_window: Arc<ReceiveWindow>,
@@ -231,8 +257,7 @@ impl Connection {
         limits: Limits,
         is_client: bool,
         peer_certificates: Option<Vec<CertificateDer<'static>>>,
-        keepalive_interval: Option<Duration>,
-        idle_timeout: Option<Duration>,
+        timers: ConnectionTimers,
     ) -> Result<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -290,13 +315,7 @@ impl Connection {
             peer_identity: peer_certificates.map(|certificates| PeerIdentity { certificates }),
         });
 
-        spawn_connection_tasks(
-            stream,
-            shared.clone(),
-            limits.max_frame_size,
-            keepalive_interval,
-            idle_timeout,
-        );
+        spawn_connection_tasks(stream, shared.clone(), limits.max_frame_size, timers);
 
         Ok(Self { shared })
     }
@@ -486,6 +505,13 @@ impl ConnectionShared {
             biased;
             () = async {
                 loop {
+                    let closed = self.close_notify.notified();
+                    if self.closed.load(Ordering::Acquire) { break; }
+                    closed.await;
+                }
+            } => Err(Error::ConnectionClosed),
+            () = async {
+                loop {
                     let notified = state.send_notify.notified();
                     if state.send_terminal.load(Ordering::Acquire) { break; }
                     notified.await;
@@ -514,13 +540,13 @@ impl ConnectionShared {
 
         let proto_stream_id =
             VarInt::from_u64(stream_id).map_err(|e| Error::Protocol(e.to_string()))?;
-        let encoded_len = Frame::Stream {
-            stream_id: proto_stream_id,
-            fin,
-            payload: payload.clone(),
-        }
-        .encoded_len()?;
-        if encoded_len > self.limits.max_frame_size {
+        if payload.len() > stream_payload_capacity(self.limits.max_frame_size, proto_stream_id) {
+            let encoded_len = Frame::Stream {
+                stream_id: proto_stream_id,
+                fin,
+                payload,
+            }
+            .encoded_len()?;
             return Err(Error::LimitExceeded(format!(
                 "encoded stream frame size {encoded_len} exceeds max frame size {}",
                 self.limits.max_frame_size
@@ -602,7 +628,6 @@ impl ConnectionShared {
         }
 
         if fin {
-            state.send_terminal.store(true, Ordering::Release);
             state.send_notify.notify_waiters();
         }
 
@@ -642,16 +667,18 @@ impl ConnectionShared {
             return Err(Error::ConnectionClosed);
         }
         state.reset_queued.store(true, Ordering::Release);
-        queues.by_stream.remove(&stream_id);
+        let discarded = queues.by_stream.remove(&stream_id);
         queues.ready.retain(|id| *id != stream_id);
         queues.control.push_back(Frame::ResetStream {
             stream_id: proto_stream_id,
             error_code,
         });
         state.send_terminal.store(true, Ordering::Release);
+        drop(queues);
+        // Returning permits can wake application tasks.
         state.outbound_stream_bytes.close();
         state.send_notify.notify_waiters();
-        drop(queues);
+        drop(discarded);
         self.writer.notify.notify_one();
         Ok(())
     }
@@ -661,8 +688,11 @@ impl ConnectionShared {
         stream_id: u64,
         state: &Arc<StreamState>,
     ) {
-        if !state.send_terminal.load(Ordering::Acquire) {
-            let _ = self.reset_stream(stream_id, state, 0).await;
+        if !state.send_terminal.load(Ordering::Acquire)
+            && self.reset_stream(stream_id, state, 0).await.is_err()
+            && !self.closed.load(Ordering::Acquire)
+        {
+            self.mark_closed().await;
         }
         self.try_retire_stream(stream_id).await;
     }
@@ -750,26 +780,11 @@ impl ConnectionShared {
     }
 
     pub(crate) fn max_stream_payload(&self, stream_id: u64) -> usize {
-        let mut low = 0usize;
-        let mut high = self.limits.max_frame_size.min(u32::MAX as usize);
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            let fits = VarInt::from_u64(stream_id)
-                .ok()
-                .and_then(|stream_id| {
-                    let payload_len = u64::try_from(middle)
-                        .ok()
-                        .and_then(|len| VarInt::from_u64(len).ok())?;
-                    Some(1 + stream_id.encoded_len() + 1 + payload_len.encoded_len() + middle)
-                })
-                .is_some_and(|len| len <= self.limits.max_frame_size);
-            if fits {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        low.min(self.limits.max_outbound_stream_bytes)
+        let Ok(id) = VarInt::from_u64(stream_id) else {
+            return 0;
+        };
+        stream_payload_capacity(self.limits.max_frame_size, id)
+            .min(self.limits.max_outbound_stream_bytes)
     }
 
     async fn on_remote_stream_frame(
@@ -789,8 +804,9 @@ impl ConnectionShared {
         ensure_peer_send_open(&state, stream_id, "stream frame")?;
         self.receive_window.receive(payload.len())?;
         state.receive_window.receive(payload.len())?;
-        if self.receive_window.needs_update() || state.receive_window.needs_update() {
-            self.writer.notify.notify_one();
+        let stream_update = state.receive_window.needs_update();
+        if stream_update || self.receive_window.needs_update() {
+            self.writer.request_credit_update(stream_update);
         }
 
         if !payload.is_empty() {
@@ -817,7 +833,6 @@ impl ConnectionShared {
         ensure_peer_send_open(&state, stream_id, "reset")?;
 
         state.mark_reset(error_code);
-        state.mark_recv_terminal();
         self.try_retire_stream(stream_id).await;
         Ok(())
     }
@@ -899,7 +914,6 @@ impl ConnectionShared {
             return;
         }
 
-        state.release_open_permit().await;
         let mut streams = self.streams.lock().await;
         if let Some(current) = streams.get(&stream_id)
             && Arc::ptr_eq(current, &state)
@@ -914,6 +928,8 @@ impl ConnectionShared {
                 .receive_windows
                 .remove(&stream_id);
         }
+        drop(streams);
+        state.release_open_permit().await;
         debug!(stream_id, "stream reached terminal state");
     }
 
@@ -949,8 +965,9 @@ impl ConnectionShared {
         }
     }
 
-    fn record_sent(&self, payload_len: usize) {
-        self.stats_frames_sent.fetch_add(1, Ordering::Relaxed);
+    fn record_sent(&self, frames: usize, payload_len: usize) {
+        self.stats_frames_sent
+            .fetch_add(frames as u64, Ordering::Relaxed);
         self.stats_bytes_sent
             .fetch_add(payload_len as u64, Ordering::Relaxed);
     }
@@ -970,6 +987,7 @@ impl WriterState {
     ) -> Self {
         Self {
             max_control_frames,
+            stream_credit_pending: AtomicBool::new(false),
             receive_window,
             queues: Mutex::new(WriterQueues {
                 by_stream: HashMap::new(),
@@ -995,6 +1013,11 @@ impl WriterState {
         let mut queues = self.queues.lock().await;
         if queues.closing || chunk.state.send_terminal.load(Ordering::Acquire) {
             return false;
+        }
+        // Publish FIN and the terminal state together. A fast writer may
+        // finish the stream as soon as the queue lock is released.
+        if chunk.fin {
+            chunk.state.send_terminal.store(true, Ordering::Release);
         }
         let q = queues.by_stream.entry(stream_id).or_default();
         let was_empty = q.is_empty();
@@ -1042,15 +1065,54 @@ impl WriterState {
         self.notify.notify_waiters();
     }
 
+    fn request_credit_update(&self, stream: bool) {
+        if stream {
+            self.stream_credit_pending.store(true, Ordering::Release);
+        }
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
     async fn next_frame(&self) -> Option<Frame> {
+        let mut frames = Vec::new();
+        self.next_batch(&mut frames, 1).await;
+        frames.pop()
+    }
+
+    // Only take frames already eligible. Never delay a small request in
+    // anticipation of a later write. Allow a queued FIN after exactly
+    // 16 KiB. The final frame may cross the soft byte threshold.
+    async fn next_batch(&self, frames: &mut Vec<Frame>, limit: usize) {
+        debug_assert!(frames.is_empty());
         loop {
             let notified = self.notify.notified();
             let mut queues = self.queues.lock().await;
+            let mut size = 0;
+            while let Some(frame) = self.take_ready(&mut queues) {
+                let end = matches!(frame, Frame::ConnectionClose { .. });
+                if let Frame::Stream { payload, .. } = &frame {
+                    size += payload.len();
+                }
+                frames.push(frame);
+                if end || size > 16 * 1024 || frames.len() >= limit {
+                    break;
+                }
+            }
+            if !frames.is_empty() || (queues.closing && !queues.graceful_close) {
+                return;
+            }
+            drop(queues);
+            notified.await;
+        }
+    }
+
+    fn take_ready(&self, queues: &mut WriterQueues) -> Option<Frame> {
+        loop {
             if queues.closing && !queues.graceful_close {
                 return queues
                     .control
                     .pop_front()
-                    .or_else(|| take_close_frame(&mut queues));
+                    .or_else(|| take_close_frame(queues));
             }
             // SETTINGS and OPEN must precede dependent traffic. Alternate other
             // control work with one eligible data frame to avoid starvation.
@@ -1070,24 +1132,29 @@ impl WriterState {
                     queues.control_turn = false;
                     return Some(Frame::MaxData { maximum });
                 }
-                let update = queues.receive_windows.iter().find_map(|(id, state)| {
-                    let state = state.upgrade()?;
-                    if state.recv_terminal.load(Ordering::Acquire)
-                        || state.recv_discarded.load(Ordering::Acquire)
-                    {
-                        return None;
+                // Clear before the scan so a concurrent consumer can request
+                // another pass without losing its notification.
+                if self.stream_credit_pending.swap(false, Ordering::AcqRel) {
+                    let update = queues.receive_windows.iter().find_map(|(id, state)| {
+                        let state = state.upgrade()?;
+                        if state.recv_terminal.load(Ordering::Acquire)
+                            || state.recv_discarded.load(Ordering::Acquire)
+                        {
+                            return None;
+                        }
+                        state
+                            .receive_window
+                            .update()
+                            .map(|maximum| Frame::MaxStreamData {
+                                stream_id: VarInt::from_u64(*id).expect("valid stream ID"),
+                                maximum,
+                            })
+                    });
+                    if let Some(frame) = update {
+                        self.stream_credit_pending.store(true, Ordering::Release);
+                        queues.control_turn = false;
+                        return Some(frame);
                     }
-                    state
-                        .receive_window
-                        .update()
-                        .map(|maximum| Frame::MaxStreamData {
-                            stream_id: VarInt::from_u64(*id).expect("valid stream ID"),
-                            maximum,
-                        })
-                });
-                if let Some(frame) = update {
-                    queues.control_turn = false;
-                    return Some(frame);
                 }
             }
             let conn_credit = queues.peer_limit.saturating_sub(queues.sent);
@@ -1111,15 +1178,11 @@ impl WriterState {
                     .saturating_sub(sent);
                 // Use this stream's header width without allocating according
                 // to a peer-provided maximum.
-                let capacity = max_frame - 2 - chunk.stream_id.encoded_len();
-                let header = VarInt::from_u64(capacity as u64)
-                    .expect("bounded frame size")
-                    .encoded_len();
-                let count = chunk.payload.len().min(
-                    conn_credit
-                        .min(stream_credit)
-                        .min((capacity - header) as u64) as usize,
-                );
+                let capacity = stream_payload_capacity(max_frame, chunk.stream_id);
+                let count = chunk
+                    .payload
+                    .len()
+                    .min(conn_credit.min(stream_credit).min(capacity as u64) as usize);
                 if !settings || (count == 0 && !chunk.payload.is_empty()) {
                     queues.ready.push_back(id);
                     continue;
@@ -1149,15 +1212,25 @@ impl WriterState {
             }
             if !queues.control_turn {
                 queues.control_turn = true;
-                drop(queues);
                 continue;
             }
             if queues.closing && queues.by_stream.is_empty() {
-                return take_close_frame(&mut queues);
+                return take_close_frame(queues);
             }
-            drop(queues);
-            notified.await;
+            return None;
         }
+    }
+}
+
+// Account for the payload length itself. At a varint boundary the
+// longest representable short payload can be larger than the next fit.
+fn stream_payload_capacity(max_frame: usize, id: VarInt) -> usize {
+    let space = max_frame - 2 - id.encoded_len();
+    match space {
+        0..=65 => (space - 1).min(63),
+        66..=16_387 => (space - 2).min(16_383),
+        16_388..=1_073_741_831 => (space - 4).min(1_073_741_823),
+        _ => space - 8,
     }
 }
 
@@ -1196,6 +1269,7 @@ impl StreamState {
                 connection_closed: false,
             }),
             inbound_notify: Notify::new(),
+            read_waker: Default::default(),
             inbound_stream_bytes: Arc::new(Semaphore::new(max_inbound_stream_bytes)),
             outbound_stream_bytes: Arc::new(Semaphore::new(max_outbound_stream_bytes)),
             outbound_stream_frames: Arc::new(Semaphore::new(max_outbound_frames)),
@@ -1274,22 +1348,33 @@ impl StreamState {
         if let Some(tail) = inbound.chunks.back_mut()
             && let ReceiveBuffer::Page(page) = &mut tail.data
             && page.len() + payload.len() <= page_size
+            // Avoid repeatedly copying a nearly full, partially consumed page.
+            && (page.len() + payload_len <= page.capacity() || page.len() < page_size / 2)
         {
+            if page.len() + payload_len > page.capacity() {
+                let cap = (page.capacity() * 2)
+                    .max(page.len() + payload_len)
+                    .min(page_size);
+                let mut grown = BytesMut::with_capacity(cap);
+                grown.extend_from_slice(page);
+                *page = grown;
+            }
             page.extend_from_slice(&payload);
-            tail._conn_permit
+            tail.conn_permit
                 .as_mut()
                 .expect("nonempty page")
                 .merge(conn_permit.expect("nonempty payload"));
-            tail._stream_permit
+            tail.stream_permit
                 .as_mut()
                 .expect("nonempty page")
                 .merge(stream_permit.expect("nonempty payload"));
             drop(inbound);
-            self.inbound_notify.notify_one();
+            self.notify_data();
             return Ok(());
         }
         let data = if payload.len() < page_size.div_ceil(2) {
-            let mut page = BytesMut::with_capacity(page_size);
+            // Grow on demand. One small message must not pin an entire page.
+            let mut page = BytesMut::with_capacity(payload_len.max(256).min(page_size));
             page.extend_from_slice(&payload);
             ReceiveBuffer::Page(page)
         } else {
@@ -1300,20 +1385,31 @@ impl StreamState {
             connection_window: shared.receive_window.clone(),
             stream_window: self.receive_window.clone(),
             writer: Arc::downgrade(&shared.writer),
-            _conn_permit: conn_permit,
-            _stream_permit: stream_permit,
+            conn_permit,
+            stream_permit,
         });
         drop(inbound);
 
-        self.inbound_notify.notify_one();
+        self.notify_data();
         Ok(())
+    }
+
+    fn notify_data(&self) {
+        if self.recv_mode.load(Ordering::Acquire) == 2 {
+            self.read_waker.wake();
+        } else {
+            self.inbound_notify.notify_one();
+        }
     }
 
     fn mark_reset(&self, error_code: u64) {
         let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
         inbound.reset_error = Some(error_code);
-        inbound.chunks.clear();
+        let discarded = std::mem::take(&mut inbound.chunks);
         drop(inbound);
+        drop(discarded);
+        self.recv_terminal.store(true, Ordering::Release);
+        self.read_waker.wake();
         self.inbound_notify.notify_waiters();
     }
 
@@ -1322,6 +1418,7 @@ impl StreamState {
         inbound.fin_received = true;
         drop(inbound);
         self.recv_terminal.store(true, Ordering::Release);
+        self.read_waker.wake();
         self.inbound_notify.notify_waiters();
     }
 
@@ -1334,6 +1431,7 @@ impl StreamState {
         self.inbound_stream_bytes.close();
         self.outbound_stream_bytes.close();
         self.outbound_stream_frames.close();
+        self.read_waker.wake();
         self.inbound_notify.notify_waiters();
     }
 
@@ -1343,10 +1441,53 @@ impl StreamState {
     }
 
     pub(crate) fn discard_inbound(&self) {
+        self.read_waker.take();
         self.recv_discarded.store(true, Ordering::Release);
         let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
-        inbound.chunks.clear();
+        let discarded = std::mem::take(&mut inbound.chunks);
         drop(inbound);
+        drop(discarded);
+    }
+
+    // Keep unread tails in the same queue as chunk reads. RESET can then
+    // discard every unconsumed byte and return its credit immediately.
+    pub(crate) fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<Result<bool>> {
+        let mut registered = false;
+        loop {
+            let mut inbound = self.inbound.lock().expect("inbound mutex poisoned");
+            if let Some(code) = inbound.reset_error {
+                return Poll::Ready(Err(Error::StreamReset(code)));
+            }
+            if let Some(chunk) = inbound.chunks.front_mut() {
+                let count = buf.remaining().min(chunk.data.len());
+                buf.put_slice(&chunk.data[..count]);
+                if count == chunk.data.len() {
+                    let consumed = inbound.chunks.pop_front();
+                    drop(inbound);
+                    drop(consumed);
+                } else {
+                    chunk.data.advance(count);
+                    chunk.consume(count);
+                }
+                return Poll::Ready(Ok(false));
+            }
+            if inbound.fin_received {
+                return Poll::Ready(Ok(true));
+            }
+            if inbound.connection_closed {
+                return Poll::Ready(Err(Error::ConnectionClosed));
+            }
+            if registered {
+                return Poll::Pending;
+            }
+            drop(inbound);
+            self.read_waker.register(cx.waker());
+            registered = true;
+        }
     }
 
     pub(crate) async fn read_chunk(&self) -> Result<Option<InboundChunk>> {
@@ -1420,7 +1561,7 @@ pub fn fuzz_connection_state(is_client: bool, frames: &[Vec<u8>]) {
             max_outbound_stream_bytes: 512,
             ..Limits::default()
         };
-        let connection = Connection::new(transport, limits, is_client, None, None, None)
+        let connection = Connection::new(transport, limits, is_client, None, Default::default())
             .expect("fuzz connection");
 
         for frame in frames.iter().take(64) {
@@ -1445,15 +1586,21 @@ fn spawn_connection_tasks(
     stream: BoxIo,
     shared: Arc<ConnectionShared>,
     max_frame_size: usize,
-    keepalive_interval: Option<Duration>,
-    idle_timeout: Option<Duration>,
+    timers: ConnectionTimers,
 ) {
+    let ConnectionTimers {
+        settings_timeout,
+        keepalive_interval,
+        idle_timeout,
+    } = timers;
     let mut codec = LengthDelimitedCodec::builder();
-    codec.max_frame_length(max_frame_size);
+    // SETTINGS is at most one type byte and three eight-byte varints.
+    // Do not reserve a full DATA buffer until SETTINGS has been validated.
+    codec.max_frame_length(Limits::MIN_FRAME_SIZE);
     codec.length_field_type::<u32>();
 
-    let framed = Framed::new(stream, codec.new_codec());
-    let (mut sink, mut source) = framed.split();
+    let (reader, sink) = tokio::io::split(stream);
+    let mut source = FramedRead::new(reader, codec.new_codec());
 
     let mut tasks = tokio::task::JoinSet::new();
     let cleanup_shared = shared.clone();
@@ -1484,22 +1631,28 @@ fn spawn_connection_tasks(
     let reader_shared = shared.clone();
     tasks.spawn(async move {
         info!("reader task started");
+        let mut awaiting_settings = true;
+        let mut timeout =
+            Some(idle_timeout.map_or(settings_timeout, |idle| idle.min(settings_timeout)));
         loop {
             let item = tokio::select! {
                 biased;
                 () = reader_shared.wait_terminated() => break,
                 item = async {
-                    match idle_timeout {
+                    match timeout {
                         Some(timeout) => tokio::time::timeout(timeout, source.next()).await,
                         None => Ok(source.next().await),
                     }
                 } => item,
             };
             let Ok(item) = item else {
-                warn!(?idle_timeout, "connection idle timeout elapsed");
-                let _ = reader_shared
-                    .initiate_close(1, "connection idle timeout elapsed".to_owned())
-                    .await;
+                let reason = if awaiting_settings && timeout == Some(settings_timeout) {
+                    "peer SETTINGS timeout elapsed"
+                } else {
+                    "connection idle timeout elapsed"
+                };
+                warn!(?timeout, reason);
+                let _ = reader_shared.initiate_close(1, reason.to_owned()).await;
                 return;
             };
             let Some(item) = item else {
@@ -1510,7 +1663,13 @@ fn spawn_connection_tasks(
                 Ok(bytes) => {
                     reader_shared.record_received(bytes.len());
                     match handle_incoming_frame(reader_shared.clone(), bytes).await {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if awaiting_settings {
+                                awaiting_settings = false;
+                                source.decoder_mut().set_max_frame_length(max_frame_size);
+                                timeout = idle_timeout;
+                            }
+                        }
                         Ok(false) => break,
                         Err(error) => {
                             warn!(%error, "reader task failed while handling frame");
@@ -1562,62 +1721,8 @@ fn spawn_connection_tasks(
         });
     }
 
-    let writer_shared = shared.clone();
-    tasks.spawn(async move {
-        info!("writer task started");
-        while let Some(frame) = writer_shared.writer.next_frame().await {
-            let mut encoded = BytesMut::new();
-            match frame.encode(&mut encoded) {
-                Ok(()) => {
-                    let encoded_len = encoded.len();
-                    let result = tokio::select! {
-                        biased;
-                        () = writer_shared.wait_terminated() => break,
-                        result = sink.send(encoded.freeze()) => result,
-                    };
-                    if let Err(error) = result {
-                        warn!(%error, "writer send failure");
-                        break;
-                    }
-                    writer_shared.record_sent(encoded_len);
-                    let terminal_id = match &frame {
-                        Frame::Stream {
-                            stream_id,
-                            fin: true,
-                            ..
-                        }
-                        | Frame::ResetStream { stream_id, .. } => Some(stream_id.into_inner()),
-                        _ => None,
-                    };
-                    if let Some(id) = terminal_id {
-                        if let Some(state) = writer_shared.streams.lock().await.get(&id) {
-                            state.send_complete.store(true, Ordering::Release);
-                        }
-                        writer_shared.try_retire_stream(id).await;
-                    }
+    tasks.spawn(run_writer(shared.clone(), sink));
 
-                    if let Frame::ConnectionClose { .. } = frame {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, "writer encode failure");
-                    break;
-                }
-            }
-        }
-
-        tokio::select! {
-            biased;
-            () = writer_shared.wait_terminated() => {},
-            result = sink.close() => {
-                if let Err(error) = result { warn!(%error, "writer sink close failed"); }
-            }
-        }
-
-        writer_shared.mark_closed().await;
-        info!("writer task exited");
-    });
     tokio::spawn(async move {
         let deadline = async {
             loop {
@@ -1652,6 +1757,96 @@ fn spawn_connection_tasks(
         shared.joined.store(true, Ordering::Release);
         shared.close_notify.notify_waiters();
     });
+}
+
+async fn run_writer(
+    writer_shared: Arc<ConnectionShared>,
+    mut sink: impl tokio::io::AsyncWrite + Unpin,
+) {
+    info!("writer task started");
+    const MAX_BATCH: usize = 16;
+    let mut frames = Vec::with_capacity(MAX_BATCH);
+    let mut encoded = BytesMut::new();
+    loop {
+        writer_shared
+            .writer
+            .next_batch(&mut frames, MAX_BATCH)
+            .await;
+        if frames.is_empty() {
+            break;
+        }
+        let closing = matches!(frames.last(), Some(Frame::ConnectionClose { .. }));
+        let mut terminal = [0; MAX_BATCH];
+        let mut completed = 0;
+        let count = frames.len();
+        let mut payload_bytes = 0;
+        let write = async {
+            for frame in frames.drain(..) {
+                let len = frame.encoded_len()?;
+                let prefix = u32::try_from(len)
+                    .map_err(|_| Error::LimitExceeded("record length overflow".into()))?;
+                // Flush before combining a large frame with pending
+                // records so buffer growth is bounded on 32-bit targets.
+                if !encoded.is_empty() && len > 64 * 1024 {
+                    sink.write_all(&encoded).await?;
+                    encoded.clear();
+                }
+                encoded.reserve(4 + len);
+                encoded.put_u32(prefix);
+                frame.encode(&mut encoded)?;
+                payload_bytes += len;
+                if let Frame::Stream {
+                    stream_id,
+                    fin: true,
+                    ..
+                }
+                | Frame::ResetStream { stream_id, .. } = frame
+                {
+                    terminal[completed] = stream_id.into_inner();
+                    completed += 1;
+                }
+            }
+            sink.write_all(&encoded).await?;
+            sink.flush().await?;
+            Ok::<_, Error>(())
+        };
+        tokio::select! {
+            biased;
+            () = writer_shared.wait_terminated() => break,
+            result = write => {
+                if let Err(error) = result {
+                    warn!(%error, "writer send failure");
+                    writer_shared.mark_closed().await;
+                    return;
+                }
+            }
+        }
+        encoded.clear();
+        if encoded.capacity() > 128 * 1024 {
+            encoded = BytesMut::new();
+        }
+        writer_shared.record_sent(count, payload_bytes);
+        for &id in &terminal[..completed] {
+            if let Some(state) = writer_shared.streams.lock().await.get(&id) {
+                state.send_complete.store(true, Ordering::Release);
+            }
+            writer_shared.try_retire_stream(id).await;
+        }
+        if closing {
+            break;
+        }
+    }
+
+    tokio::select! {
+        biased;
+        () = writer_shared.wait_terminated() => {},
+        result = sink.shutdown() => {
+            if let Err(error) = result { warn!(%error, "writer sink close failed"); }
+        }
+    }
+
+    writer_shared.mark_closed().await;
+    info!("writer task exited");
 }
 
 async fn handle_incoming_frame(shared: Arc<ConnectionShared>, bytes: BytesMut) -> Result<bool> {
@@ -1751,7 +1946,11 @@ async fn handle_incoming_frame(shared: Arc<ConnectionShared>, bytes: BytesMut) -
             debug!("received ping");
         }
         Frame::ConnectionClose { error_code, reason } => {
-            info!(error_code = error_code.into_inner(), reason = %reason, "received remote close");
+            info!(
+                error_code = error_code.into_inner(),
+                reason_bytes = reason.len(),
+                "received remote close"
+            );
             shared.mark_closed().await;
             return Ok(false);
         }
@@ -1822,7 +2021,7 @@ mod tests {
             max_outbound_stream_bytes: 8,
             ..Default::default()
         };
-        let conn = super::Connection::new(io, limits, true, None, None, None).unwrap();
+        let conn = super::Connection::new(io, limits, true, None, Default::default()).unwrap();
         let (send, _recv) = conn.open_bi().await.unwrap();
         let mut oversized = Box::pin(send.write_chunk(Bytes::from_static(b"123456789")));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1842,7 +2041,8 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
         let (io, _peer) = tokio::io::duplex(64);
-        let conn = super::Connection::new(io, Default::default(), true, None, None, None).unwrap();
+        let conn =
+            super::Connection::new(io, Default::default(), true, None, Default::default()).unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let permits = conn
             .shared
@@ -1884,7 +2084,8 @@ mod tests {
     #[tokio::test]
     async fn terminal_shutdown_releases_reader_even_when_peer_is_silent() {
         let (io, _silent_peer) = tokio::io::duplex(1024);
-        let conn = super::Connection::new(io, Default::default(), true, None, None, None).unwrap();
+        let conn =
+            super::Connection::new(io, Default::default(), true, None, Default::default()).unwrap();
         let shared = std::sync::Arc::downgrade(&conn.shared);
         conn.close("done").await.unwrap();
         conn.wait_closed().await;
@@ -1943,7 +2144,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::task::{Context, Waker};
         let (io, _peer) = tokio::io::duplex(1024);
-        let conn = super::Connection::new(io, Default::default(), true, None, None, None).unwrap();
+        let conn =
+            super::Connection::new(io, Default::default(), true, None, Default::default()).unwrap();
         let queue_guard = conn.shared.writer.queues.lock().await;
         {
             let mut open = Box::pin(conn.open_bi());
@@ -1968,7 +2170,8 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
         let (io, _peer) = tokio::io::duplex(1024);
-        let conn = super::Connection::new(io, Default::default(), true, None, None, None).unwrap();
+        let conn =
+            super::Connection::new(io, Default::default(), true, None, Default::default()).unwrap();
         conn.shared.on_remote_open(1).await.unwrap();
         let _streams_guard = conn.shared.streams.lock().await;
         let mut accept = Box::pin(conn.accept_bi());

@@ -1,4 +1,7 @@
 use muxtls::{Endpoint, ServerConfig};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::error;
 
 #[tokio::main]
@@ -10,20 +13,35 @@ async fn main() -> muxtls::Result<()> {
         )
         .init();
 
-    let (server_config, _cert) = ServerConfig::self_signed_for_localhost()?;
-    let endpoint = Endpoint::server("127.0.0.1:4433", server_config).await?;
+    let (server_config, cert) = ServerConfig::self_signed_for_localhost()?;
+    let endpoint = Arc::new(
+        Endpoint::server("127.0.0.1:4433", server_config)
+            .await?
+            .with_idle_timeout(Duration::from_secs(60)),
+    );
+    let path = format!("muxtls-echo-{}.der", std::process::id());
+    std::fs::File::create_new(&path)?.write_all(cert.as_ref())?;
     println!("echo server listening on {}", endpoint.local_addr()?);
+    println!("cargo run -p muxtls --example echo_client -- {path}");
 
+    let capacity = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
-        let connection = match endpoint.accept().await {
-            Ok(connection) => connection,
-            Err(err @ (muxtls::Error::TlsHandshake(_) | muxtls::Error::Timeout(_))) => {
-                error!(%err, "TLS handshake failed");
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
+        let permit = capacity
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("server capacity");
+        let (socket, _) = endpoint.accept_tcp().await?;
+        let endpoint = endpoint.clone();
         tokio::spawn(async move {
+            let _permit = permit;
+            let connection = match endpoint.accept_from(socket).await {
+                Ok(connection) => connection,
+                Err(err) => {
+                    error!(%err, "TLS handshake failed");
+                    return;
+                }
+            };
             loop {
                 let (send, recv) = match connection.accept_bi().await {
                     Ok(stream) => stream,

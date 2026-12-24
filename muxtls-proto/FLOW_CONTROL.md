@@ -40,7 +40,10 @@ payload per stream and connection. Each stream can queue up to
 `max_queued_outbound_frames / max_open_streams` chunks. The control queue
 requires at least `3 * max_open_streams + 2` slots. Window updates are
 coalesced separately. The receiver combines small payloads into pages of up
-to 16 KiB. Chunk boundaries carry no application-level meaning.
+to 16 KiB. Small pages grow on demand. Chunk boundaries carry no
+application-level meaning. The writer groups up to 16 eligible frames
+without waiting for more data. Each frame retains its own length prefix
+and spends credit independently.
 
 The writer rotates among streams with available credit. One stalled stream
 can exhaust a shared connection window if the two windows are the same size.
@@ -53,7 +56,9 @@ Each direction uses either chunk operations or Tokio I/O traits. Finish
 chunk writes with `SendStream::finish` and trait writes with
 `AsyncWriteExt::shutdown`. Flushing publishes buffered writes to the
 connection queue. Dropping an unfinished send half resets its direction and
-can discard queued data. Dropping a receive half releases unread data.
+can discard queued data. Dropping a receive half or receiving RESET
+releases unread data, including the remainder of a partial read. A
+normal FIN preserves unread data.
 
 Cancelling `open_bi` before it returns does not consume an ID or publish an
 OPEN. Cancelling `accept_bi` leaves the next stream available. Cancelling a

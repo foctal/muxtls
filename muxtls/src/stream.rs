@@ -10,7 +10,6 @@ use crate::connection::{ConnectionShared, InboundChunk, StreamState};
 use crate::error::{Error, Result};
 
 type WriteFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
-type ReadFuture = Pin<Box<dyn Future<Output = Result<Option<InboundChunk>>> + Send + 'static>>;
 
 /// Writable half of a bidirectional stream.
 ///
@@ -30,14 +29,13 @@ pub struct SendStream {
 /// Readable half of a bidirectional stream.
 ///
 /// A direction selects chunk reads or AsyncRead on first use. Mixing these
-/// APIs returns an error rather than skipping data. Receive halves cannot be
-/// cloned, so an unread remainder always has exactly one owner.
+/// APIs returns an error. Unread bytes remain in the receive queue until
+/// consumed or discarded. A peer reset discards them and subsequent Tokio
+/// reads report [`io::ErrorKind::ConnectionReset`] with [`Error::StreamReset`].
 pub struct RecvStream {
     pub(crate) stream_id: u64,
     pub(crate) state: std::sync::Arc<StreamState>,
     pub(crate) shared: std::sync::Arc<ConnectionShared>,
-    read_fut: Option<ReadFuture>,
-    read_buf: Option<InboundChunk>,
     eof: bool,
 }
 
@@ -110,8 +108,6 @@ impl RecvStream {
             stream_id,
             state,
             shared,
-            read_fut: None,
-            read_buf: None,
             eof: false,
         }
     }
@@ -135,6 +131,13 @@ impl RecvStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
+        if self
+            .state
+            .send_terminal
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         self.state
             .send_dropped
             .store(true, std::sync::atomic::Ordering::Release);
@@ -145,6 +148,13 @@ impl Drop for SendStream {
 impl Drop for RecvStream {
     fn drop(&mut self) {
         self.state.discard_inbound();
+        if self
+            .state
+            .recv_terminal
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         self.state
             .recv_dropped
             .store(true, std::sync::atomic::Ordering::Release);
@@ -291,58 +301,36 @@ impl AsyncRead for RecvStream {
             return Poll::Ready(Ok(()));
         }
 
-        loop {
-            if let Some(chunk) = this.read_buf.as_mut() {
-                let count = chunk.data.len().min(buf.remaining());
-                if count == 0 {
-                    this.read_buf = None;
-                    continue;
-                }
-                buf.put_slice(&chunk.data[..count]);
-                chunk.data.advance(count);
-                chunk.consume(count);
-                if chunk.data.is_empty() {
-                    this.read_buf = None;
-                }
-                return Poll::Ready(Ok(()));
+        if this.eof {
+            return Poll::Ready(Ok(()));
+        }
+        match this.state.poll_read(cx, buf) {
+            Poll::Ready(Ok(eof)) => {
+                this.eof = eof;
+                Poll::Ready(Ok(()))
             }
-
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-
-            if this.read_fut.is_none() {
-                let state = this.state.clone();
-                this.read_fut = Some(Box::pin(async move { state.read_chunk().await }));
-            }
-
-            let fut = this.read_fut.as_mut().expect("read future exists");
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(Some(chunk))) => {
-                    this.read_fut = None;
-                    this.read_buf = Some(chunk);
-                }
-                Poll::Ready(Ok(None)) => {
-                    this.read_fut = None;
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Err(err)) => {
-                    this.read_fut = None;
-                    return Poll::Ready(Err(to_io_error(err)));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(to_io_error(error))),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 fn to_io_error(err: Error) -> io::Error {
-    io::Error::other(err.to_string())
+    let kind = match err {
+        Error::StreamReset(_) => io::ErrorKind::ConnectionReset,
+        Error::ConnectionClosed => io::ErrorKind::BrokenPipe,
+        Error::Timeout(_) => io::ErrorKind::TimedOut,
+        Error::Io(error) => return error,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err)
 }
 
 fn select_mode(mode: &std::sync::atomic::AtomicUsize, requested: usize) -> Result<()> {
     use std::sync::atomic::Ordering;
+    if mode.load(Ordering::Acquire) == requested {
+        return Ok(());
+    }
     match mode.compare_exchange(0, requested, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(()),
         Err(existing) if existing == requested => Ok(()),

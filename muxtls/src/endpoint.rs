@@ -9,7 +9,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, instrument};
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::connection::Connection;
+use crate::connection::{Connection, ConnectionTimers};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 
@@ -31,8 +31,7 @@ pub struct Endpoint {
     inner: EndpointInner,
     limits: Limits,
     handshake_timeout: Duration,
-    keepalive_interval: Option<Duration>,
-    idle_timeout: Option<Duration>,
+    timers: ConnectionTimers,
 }
 
 enum EndpointInner {
@@ -54,21 +53,23 @@ impl Endpoint {
             inner: EndpointInner::Client { config },
             limits: Limits::default(),
             handshake_timeout: Self::DEFAULT_HANDSHAKE_TIMEOUT,
-            keepalive_interval: None,
-            idle_timeout: None,
+            timers: ConnectionTimers::default(),
         }
     }
 
     /// Binds and creates a server endpoint.
     pub async fn server(addr: impl ToSocketAddrs, config: ServerConfig) -> Result<Self> {
-        let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
+        Ok(Self::from_listener(TcpListener::bind(addr).await?, config))
+    }
+
+    /// Adopts a listener with caller-selected socket options or port.
+    pub fn from_listener(listener: TcpListener, config: ServerConfig) -> Self {
+        Self {
             inner: EndpointInner::Server { listener, config },
             limits: Limits::default(),
             handshake_timeout: Self::DEFAULT_HANDSHAKE_TIMEOUT,
-            keepalive_interval: None,
-            idle_timeout: None,
-        })
+            timers: ConnectionTimers::default(),
+        }
     }
 
     /// Overrides default limits for newly created connections.
@@ -86,12 +87,22 @@ impl Endpoint {
         self
     }
 
+    /// Bounds the wait for the first complete SETTINGS frame after TLS.
+    ///
+    /// The default is ten seconds. A shorter idle timeout takes precedence.
+    /// This timer runs in the connection reader, independently of the TLS
+    /// handshake timer. A timeout closes the connection and wakes waiters.
+    pub fn with_settings_timeout(mut self, timeout: Duration) -> Self {
+        self.timers.settings_timeout = timeout;
+        self
+    }
+
     /// Sends a `PING` frame at the configured interval on new connections.
     ///
     /// Keepalive is disabled by default. Any received frame, including `PING`,
     /// counts as activity for [`Endpoint::with_idle_timeout`].
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
-        self.keepalive_interval = Some(interval);
+        self.timers.keepalive_interval = Some(interval);
         self
     }
 
@@ -101,7 +112,7 @@ impl Endpoint {
     /// both peers, this duration should be comfortably longer than the
     /// keepalive interval.
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = Some(timeout);
+        self.timers.idle_timeout = Some(timeout);
         self
     }
 
@@ -118,6 +129,25 @@ impl Endpoint {
     /// Starts connecting to a remote server.
     #[instrument(skip(self), level = "info")]
     pub fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<Connecting> {
+        self.connect_with(addr, server_name, TcpStream::connect(addr))
+    }
+
+    /// Negotiates TLS on a connected stream. The caller bounds the TCP
+    /// dial. Server identity is still checked against the supplied name.
+    pub fn connect_from(&self, socket: TcpStream, server_name: &str) -> Result<Connecting> {
+        self.connect_with(
+            socket.peer_addr()?,
+            server_name,
+            std::future::ready(Ok(socket)),
+        )
+    }
+
+    fn connect_with(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        dial: impl Future<Output = std::io::Result<TcpStream>> + Send + 'static,
+    ) -> Result<Connecting> {
         let EndpointInner::Client { config } = &self.inner else {
             return Err(Error::EndpointRole(
                 "connect is only available on client endpoints",
@@ -129,13 +159,12 @@ impl Endpoint {
         limits.validate()?;
         self.validate_connection_policy()?;
         let handshake_timeout = self.handshake_timeout;
-        let keepalive_interval = self.keepalive_interval;
-        let idle_timeout = self.idle_timeout;
+        let timers = self.timers;
         let server_name = ClientConfig::server_name(server_name);
         let fut = async move {
             let server_name = server_name?;
             let tls = tokio::time::timeout(handshake_timeout, async {
-                let tcp = TcpStream::connect(addr).await?;
+                let tcp = dial.await?;
                 tcp.set_nodelay(true)?;
 
                 let connector = TlsConnector::from(cfg.inner.clone());
@@ -154,14 +183,7 @@ impl Endpoint {
 
             info!(remote = %addr, "client connection established");
             let peer_certificates = tls.get_ref().1.peer_certificates().map(<[_]>::to_vec);
-            Connection::new(
-                tls,
-                limits,
-                true,
-                peer_certificates,
-                keepalive_interval,
-                idle_timeout,
-            )
+            Connection::new(tls, limits, true, peer_certificates, timers)
         };
 
         Ok(Connecting {
@@ -175,15 +197,34 @@ impl Endpoint {
     /// slow TLS peer cannot delay acceptance of unrelated connections.
     #[instrument(skip(self), level = "info")]
     pub async fn accept(&self) -> Result<Connection> {
-        let EndpointInner::Server { listener, config } = &self.inner else {
-            return Err(Error::EndpointRole(
-                "accept is only available on server endpoints",
-            ));
-        };
+        let (socket, _) = self.accept_tcp().await?;
+        self.accept_from(socket).await
+    }
 
+    /// Accepts one raw TCP socket without reading any bytes. Check the
+    /// source address and reserve capacity before calling [Self::accept_from].
+    /// Drop the socket to reject a peer. No identity has been verified yet.
+    pub async fn accept_tcp(&self) -> Result<(TcpStream, SocketAddr)> {
+        let EndpointInner::Server { listener, .. } = &self.inner else {
+            return Err(Error::EndpointRole("accept_tcp requires a server endpoint"));
+        };
         self.limits.validate()?;
         self.validate_connection_policy()?;
-        let (tcp, peer) = listener.accept().await?;
+        Ok(listener.accept().await?)
+    }
+
+    /// Performs the configured server handshake on an admitted TCP stream.
+    /// The stream must still contain the entire ClientHello. Cancellation
+    /// closes the socket. Time spent in admission is outside the TLS timeout.
+    pub async fn accept_from(&self, tcp: TcpStream) -> Result<Connection> {
+        let EndpointInner::Server { config, .. } = &self.inner else {
+            return Err(Error::EndpointRole(
+                "accept_from requires a server endpoint",
+            ));
+        };
+        self.limits.validate()?;
+        self.validate_connection_policy()?;
+        let peer = tcp.peer_addr()?;
         tcp.set_nodelay(true)?;
 
         let acceptor = TlsAcceptor::from(config.inner.clone());
@@ -204,16 +245,16 @@ impl Endpoint {
             self.limits.clone(),
             false,
             peer_certificates,
-            self.keepalive_interval,
-            self.idle_timeout,
+            self.timers,
         )
     }
 
     fn validate_connection_policy(&self) -> Result<()> {
         for (name, value) in [
             ("handshake timeout", Some(self.handshake_timeout)),
-            ("keepalive interval", self.keepalive_interval),
-            ("idle timeout", self.idle_timeout),
+            ("SETTINGS timeout", Some(self.timers.settings_timeout)),
+            ("keepalive interval", self.timers.keepalive_interval),
+            ("idle timeout", self.timers.idle_timeout),
         ] {
             if let Some(value) = value
                 && (value.is_zero() || tokio::time::Instant::now().checked_add(value).is_none())
@@ -236,6 +277,7 @@ mod tests {
         let config = ClientConfig::with_custom_roots(vec![cert]).unwrap();
         for endpoint in [
             Endpoint::client(config.clone()).with_handshake_timeout(Duration::ZERO),
+            Endpoint::client(config.clone()).with_settings_timeout(Duration::ZERO),
             Endpoint::client(config.clone()).with_keepalive_interval(Duration::MAX),
             Endpoint::client(config).with_idle_timeout(Duration::ZERO),
         ] {

@@ -32,7 +32,11 @@ pub struct ServerConfig {
 impl ClientConfig {
     /// Uses explicit rustls settings and requires the sole configured ALPN on every connection.
     /// The caller is responsible for certificate verification and session policy.
+    /// Early data must be disabled. The stream protocol has no replay policy.
     pub fn from_rustls(config: rustls::ClientConfig) -> Result<Self> {
+        if config.enable_early_data {
+            return Err(Error::Config("TLS early data must be disabled".into()));
+        }
         if !matches!(config.alpn_protocols.as_slice(), [p] if (1..=255).contains(&p.len())) {
             return Err(Error::Config("exactly one valid ALPN is required".into()));
         }
@@ -97,10 +101,12 @@ impl ClientConfig {
 
     /// Builds an insecure testing-only client config that skips certificate verification.
     pub fn dangerous_insecure_no_verify_for_testing() -> Self {
-        let mut config = client_builder()
-            .expect("the configured crypto provider must support a default TLS version")
+        let builder =
+            client_builder().expect("the configured crypto provider must support TLS 1.3");
+        let algorithms = builder.crypto_provider().signature_verification_algorithms;
+        let mut config = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureNoVerify))
+            .with_custom_certificate_verifier(Arc::new(InsecureNoVerify(algorithms)))
             .with_no_client_auth();
         config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
 
@@ -176,7 +182,11 @@ impl ClientConfig {
 impl ServerConfig {
     /// Uses explicit rustls settings and requires the sole configured ALPN on every connection.
     /// The caller is responsible for certificate verification and session policy.
+    /// Early data must be disabled. The stream protocol has no replay policy.
     pub fn from_rustls(config: rustls::ServerConfig) -> Result<Self> {
+        if config.max_early_data_size != 0 {
+            return Err(Error::Config("TLS early data must be disabled".into()));
+        }
         if !matches!(config.alpn_protocols.as_slice(), [p] if (1..=255).contains(&p.len())) {
             return Err(Error::Config("exactly one valid ALPN is required".into()));
         }
@@ -216,7 +226,7 @@ impl ServerConfig {
             ));
         }
         let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -240,7 +250,7 @@ impl ServerConfig {
         }
         let client_roots = Arc::new(root_store(client_roots, "client root")?);
         let builder = rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()?;
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
         let verifier = WebPkiClientVerifier::builder_with_provider(
             client_roots,
             builder.crypto_provider().clone(),
@@ -290,7 +300,7 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 fn client_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
     Ok(
         rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()?,
+            .with_protocol_versions(&[&rustls::version::TLS13])?,
     )
 }
 
@@ -335,7 +345,7 @@ fn root_store(
 }
 
 #[derive(Debug)]
-struct InsecureNoVerify;
+struct InsecureNoVerify(rustls::crypto::WebPkiSupportedAlgorithms);
 
 impl ServerCertVerifier for InsecureNoVerify {
     fn verify_server_cert(
@@ -351,33 +361,23 @@ impl ServerCertVerifier for InsecureNoVerify {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-        ]
+        self.0.supported_schemes()
     }
 }
