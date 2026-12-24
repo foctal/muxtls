@@ -33,3 +33,31 @@ jobs:
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --locked --workspace --all-features
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: "-Dwarnings"
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace --all-features
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets --all-features
