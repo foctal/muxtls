@@ -5,21 +5,9 @@ use muxtls::{ClientConfig, Endpoint, Limits, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
-use tracing_subscriber::EnvFilter;
-
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env()
-                .add_directive("muxtls=debug".parse().expect("valid filter")),
-        )
-        .with_test_writer()
-        .try_init();
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiplexed_streams_are_isolated_and_ordered() {
-    init_tracing();
     let (server_cfg, cert) = ServerConfig::self_signed_for_localhost().expect("self-signed cert");
 
     let limits = Limits {
@@ -104,7 +92,6 @@ async fn multiplexed_streams_are_isolated_and_ordered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_frame_is_rejected() {
-    init_tracing();
     let (server_cfg, cert) = ServerConfig::self_signed_for_localhost().expect("self-signed cert");
 
     let limits = Limits {
@@ -516,7 +503,7 @@ async fn mutual_tls_exposes_verified_peer_certificates() {
     let server_key =
         PrivateKeyDer::try_from(server_identity.signing_key.serialize_der()).expect("server key");
 
-    let client_identity = rcgen::generate_simple_self_signed(vec!["client.local".to_owned()])
+    let client_identity = rcgen::generate_simple_self_signed(vec!["client.test".to_owned()])
         .expect("client identity");
     let client_cert: CertificateDer<'static> = client_identity.cert.der().clone();
     let client_key =
@@ -534,7 +521,12 @@ async fn mutual_tls_exposes_verified_peer_certificates() {
     let addr = server.local_addr().expect("server address");
     let expected_client_cert = client_cert.clone();
     let server_task = tokio::spawn(async move {
-        let conn = server.accept().await.expect("authenticated client");
+        let (socket, source) = server.accept_tcp().await.unwrap();
+        assert_eq!(source, socket.peer_addr().unwrap());
+        let conn = server
+            .accept_from(socket)
+            .await
+            .expect("authenticated client");
         let identity = conn.peer_identity().expect("client identity");
         assert_eq!(identity.certificates(), &[expected_client_cert]);
         conn.wait_closed().await;
@@ -547,7 +539,10 @@ async fn mutual_tls_exposes_verified_peer_certificates() {
     )
     .expect("mTLS client config");
     let conn = Endpoint::client(client_config)
-        .connect(addr, "localhost")
+        .connect_from(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            "localhost",
+        )
         .expect("start connect")
         .await
         .expect("connect");
@@ -571,7 +566,7 @@ async fn mutual_tls_rejects_clients_without_certificates() {
     let server_cert = server_identity.cert.der().clone();
     let server_key =
         PrivateKeyDer::try_from(server_identity.signing_key.serialize_der()).expect("server key");
-    let trusted_client = rcgen::generate_simple_self_signed(vec!["client.local".to_owned()])
+    let trusted_client = rcgen::generate_simple_self_signed(vec!["client.test".to_owned()])
         .expect("trusted client identity");
 
     let server_config = ServerConfig::from_der_with_client_auth(
@@ -641,6 +636,9 @@ async fn application_alpn_is_explicit_and_exclusive() -> Result<(), Box<dyn std:
         assert!(ClientConfig::from_rustls(tls.clone()).is_err());
     }
     tls.alpn_protocols = vec![b"app/1".to_vec()];
+    tls.enable_early_data = true;
+    assert!(ClientConfig::from_rustls(tls.clone()).is_err());
+    tls.enable_early_data = false;
     let client = Endpoint::client(ClientConfig::from_rustls(tls)?);
     let (a, b) = tokio::join!(
         client.connect(server.local_addr()?, "localhost")?,
@@ -648,4 +646,111 @@ async fn application_alpn_is_explicit_and_exclusive() -> Result<(), Box<dyn std:
     );
     assert!(a.is_err() && b.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn raw_admission_rejects_without_tls_and_bounds_silent_peers() {
+    let (cfg, cert) = ServerConfig::self_signed_for_localhost().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server =
+        Endpoint::from_listener(listener, cfg).with_handshake_timeout(Duration::from_millis(80));
+    let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (rejected, peer) = timeout(Duration::from_millis(500), server.accept_tcp())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer, first.local_addr().unwrap());
+    drop(rejected);
+    assert_eq!(
+        timeout(Duration::from_secs(1), first.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (admitted, _) = server.accept_tcp().await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(1), server.accept_from(admitted))
+            .await
+            .unwrap(),
+        Err(muxtls::Error::Timeout("TLS handshake"))
+    ));
+    let client = Endpoint::client(ClientConfig::with_custom_roots(vec![cert]).unwrap());
+    assert!(matches!(
+        client.accept_tcp().await,
+        Err(muxtls::Error::EndpointRole(_))
+    ));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (socket, _) = server.accept_tcp().await.unwrap();
+    assert!(matches!(
+        client.accept_from(socket).await,
+        Err(muxtls::Error::EndpointRole(_))
+    ));
+    assert!(matches!(
+        server.connect_from(tcp, "localhost"),
+        Err(muxtls::Error::EndpointRole(_))
+    ));
+}
+
+#[test]
+fn server_rejects_early_data_before_listening() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![b"app/1".to_vec()];
+    assert!(ServerConfig::from_rustls(tls.clone()).is_ok());
+    tls.max_early_data_size = 1024;
+    assert!(matches!(
+        ServerConfig::from_rustls(tls),
+        Err(muxtls::Error::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn adopted_sockets_verify_the_service_name_and_preserve_authenticated_io() {
+    timeout(Duration::from_secs(5), async {
+        let (cfg, cert) = ServerConfig::self_signed_for_localhost().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Endpoint::from_listener(listener, cfg);
+        let client = Endpoint::client(ClientConfig::with_custom_roots(vec![cert.clone()]).unwrap());
+        let dial = async |name: &str| {
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (admitted, _) = server.accept_tcp().await.unwrap();
+            tokio::join!(
+                client.connect_from(socket, name).unwrap(),
+                server.accept_from(admitted)
+            )
+        };
+        let (bad, rejected) = dial("wrong.invalid").await;
+        assert!(matches!(bad, Err(muxtls::Error::TlsHandshake(_))));
+        assert!(rejected.is_err());
+
+        let (local, remote) = dial("localhost").await;
+        let local = local.unwrap();
+        let remote = remote.unwrap();
+        assert_eq!(local.peer_identity().unwrap().certificates(), &[cert]);
+        let (mut tx, _rx) = local.open_bi().await.unwrap();
+        tx.write_all(b"verified").await.unwrap();
+        tx.shutdown().await.unwrap();
+        let (_reply, mut rx) = remote.accept_bi().await.unwrap();
+        let mut data = Vec::new();
+        rx.read_to_end(&mut data).await.unwrap();
+        assert_eq!(&data, b"verified");
+        local.close("done").await.unwrap();
+        tokio::join!(local.wait_closed(), remote.wait_closed());
+    })
+    .await
+    .unwrap();
 }

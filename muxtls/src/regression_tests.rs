@@ -2,6 +2,7 @@ use super::*;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::codec::Framed;
 
 fn limits() -> Limits {
     Limits {
@@ -19,15 +20,15 @@ fn limits() -> Limits {
 fn pair() -> (Connection, Connection) {
     let (a, b) = tokio::io::duplex(128);
     (
-        Connection::new(a, limits(), true, None, None, None).unwrap(),
-        Connection::new(b, limits(), false, None, None, None).unwrap(),
+        Connection::new(a, limits(), true, None, Default::default()).unwrap(),
+        Connection::new(b, limits(), false, None, Default::default()).unwrap(),
     )
 }
 
 #[tokio::test]
 async fn receiver_cleanup_waiting_on_writer_does_not_abort_graceful_close() {
     let (io, _peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     let (_send, recv) = conn.open_bi().await.unwrap();
     let guard = conn.shared.writer.queues.lock().await;
     let mut close = Box::pin(conn.close("drain queued data"));
@@ -53,8 +54,17 @@ async fn keepalive_waiting_on_writer_does_not_abort_graceful_close() {
         drain_timeout: Duration::from_secs(1),
         ..limits()
     };
-    let conn =
-        Connection::new(io, config, true, None, Some(Duration::from_millis(5)), None).unwrap();
+    let conn = Connection::new(
+        io,
+        config,
+        true,
+        None,
+        ConnectionTimers {
+            keepalive_interval: Some(Duration::from_millis(5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let guard = conn.shared.writer.queues.lock().await;
     let mut close = Box::pin(conn.close("drain queued data"));
     assert!(
@@ -192,7 +202,7 @@ async fn reset_drops_unscheduled_data_without_reordering_or_credit_leak() {
 #[tokio::test]
 async fn cancelled_close_and_reset_do_not_publish_partial_transitions() {
     let (io, _peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     let (send, _recv) = conn.open_bi().await.unwrap();
     let guard = conn.shared.writer.queues.lock().await;
     let mut cx = Context::from_waker(Waker::noop());
@@ -217,7 +227,7 @@ async fn finite_close_joins_io_and_wakes_every_waiter() {
     let (io, mut peer) = tokio::io::duplex(1);
     let mut config = limits();
     config.max_open_streams = 1;
-    let conn = Connection::new(io, config, true, None, None, None).unwrap();
+    let conn = Connection::new(io, config, true, None, Default::default()).unwrap();
     let (send, recv) = conn.open_bi().await.unwrap();
     send.write_chunk(Bytes::from(vec![1; 48])).await.unwrap();
     let mut write = Box::pin(send.write_chunk(Bytes::from(vec![2; 48])));
@@ -249,7 +259,7 @@ async fn finite_close_joins_io_and_wakes_every_waiter() {
 #[tokio::test]
 async fn last_connection_drop_uses_the_same_finite_drain_policy() {
     let (io, mut peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     let weak = Arc::downgrade(&conn.shared);
     drop(conn);
     until(|| weak.upgrade().is_none()).await;
@@ -260,7 +270,7 @@ async fn last_connection_drop_uses_the_same_finite_drain_policy() {
 #[tokio::test]
 async fn duplicate_stale_and_hostile_credit_updates_are_bounded() {
     let (io, _peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     let (send, _recv) = conn.open_bi().await.unwrap();
     async fn apply(conn: &Connection, frame: Frame) -> Result<bool> {
         let mut data = BytesMut::new();
@@ -352,24 +362,16 @@ async fn simultaneous_close_and_abort_release_transport_resources() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "explicit lifecycle stress campaign"]
+#[ignore = "runs 20,000 stream lifecycles"]
 async fn repeated_flow_control_cancellation_and_shutdown_stress() {
-    let start = std::time::Instant::now();
-    let mut frames = 0;
     for cycle in 0..20_000 {
-        if cycle % 1_000 == 0 {
-            eprintln!(
-                "STRESS progress cycles={cycle} elapsed={:?}",
-                start.elapsed()
-            );
-        }
         let (a, b) = pair();
         let weak_a = Arc::downgrade(&a.shared);
         let weak_b = Arc::downgrade(&b.shared);
         let (mut send, _recv) = a.open_bi().await.unwrap();
         let (_send, mut recv) = b.accept_bi().await.unwrap();
         let payload = vec![(cycle % 251) as u8; 4096];
-        let transfer = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
             let ((), received) = tokio::join!(
                 async {
                     send.write_all(&payload).await.unwrap();
@@ -383,34 +385,8 @@ async fn repeated_flow_control_cancellation_and_shutdown_stress() {
             );
             assert_eq!(received, payload);
         })
-        .await;
-        if transfer.is_err() {
-            for (label, conn) in [("a", &a), ("b", &b)] {
-                let queues = conn.shared.writer.queues.lock().await;
-                eprintln!(
-                    "STALL cycle={cycle} side={label} stats={:?} peer_limit={} sent={} ready={:?} controls={:?}",
-                    conn.stats(),
-                    queues.peer_limit,
-                    queues.sent,
-                    queues.ready,
-                    queues.control
-                );
-                drop(queues);
-                for (id, state) in conn.shared.streams.lock().await.iter() {
-                    eprintln!(
-                        "STREAM {id} sent={} peer_limit={} received={} recv_terminal={} send_terminal={} dispatched={}",
-                        state.sent.load(Ordering::Acquire),
-                        state.peer_limit.load(Ordering::Acquire),
-                        state.receive_window.received.load(Ordering::Acquire),
-                        state.recv_terminal.load(Ordering::Acquire),
-                        state.send_terminal.load(Ordering::Acquire),
-                        state.send_dispatched.load(Ordering::Acquire)
-                    );
-                }
-            }
-        }
-        transfer.unwrap();
-        frames += a.stats().frames_sent + b.stats().frames_sent;
+        .await
+        .unwrap_or_else(|_| panic!("stream transfer timed out at cycle {cycle}"));
         a.abort();
         b.abort();
         tokio::join!(a.wait_closed(), b.wait_closed());
@@ -423,11 +399,6 @@ async fn repeated_flow_control_cancellation_and_shutdown_stress() {
         drop((send, recv, _send, _recv, a, b));
         until(|| weak_a.upgrade().is_none() && weak_b.upgrade().is_none()).await;
     }
-    eprintln!(
-        "STRESS cycles=20000 payload_bytes={} frames={frames} elapsed={:?}",
-        20_000 * 4096,
-        start.elapsed()
-    );
 }
 
 #[tokio::test]
@@ -438,7 +409,7 @@ async fn one_stream_cannot_occupy_all_outbound_frame_slots() {
         max_queued_outbound_frames: 8,
         ..limits()
     };
-    let conn = Connection::new(io, config, true, None, None, None).unwrap();
+    let conn = Connection::new(io, config, true, None, Default::default()).unwrap();
     let (a, _a_recv) = conn.open_bi().await.unwrap();
     let (b, _b_recv) = conn.open_bi().await.unwrap();
     a.write_chunk(Bytes::from_static(b"a")).await.unwrap();
@@ -495,7 +466,7 @@ async fn tiny_peer_frames_coalesce_without_unbounded_queue_metadata() {
         max_inbound_connection_bytes: 8192,
         ..limits()
     };
-    let conn = Connection::new(io, config, true, None, None, None).unwrap();
+    let conn = Connection::new(io, config, true, None, Default::default()).unwrap();
     conn.shared.on_remote_open(1).await.unwrap();
     let (_send, recv) = conn.accept_bi().await.unwrap();
     for _ in 0..1000 {
@@ -518,7 +489,7 @@ async fn tiny_peer_frames_coalesce_without_unbounded_queue_metadata() {
 #[tokio::test]
 async fn connection_and_stream_receive_limits_are_independently_enforced() {
     let (io, _peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     for id in [1, 3, 5, 7] {
         conn.shared.on_remote_open(id).await.unwrap();
     }
@@ -537,7 +508,7 @@ async fn connection_and_stream_receive_limits_are_independently_enforced() {
     conn.abort();
     conn.wait_closed().await;
     let (io, _peer) = tokio::io::duplex(1);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     conn.shared.on_remote_open(1).await.unwrap();
     assert!(matches!(
         conn.shared
@@ -574,7 +545,7 @@ async fn graceful_peer_close_preserves_unread_data_and_fin() {
 #[tokio::test]
 async fn queued_controls_cannot_let_data_overtake_open() {
     let (io, _peer) = tokio::io::duplex(128);
-    let conn = Connection::new(io, limits(), true, None, None, None).unwrap();
+    let conn = Connection::new(io, limits(), true, None, Default::default()).unwrap();
     let writer = &conn.shared.writer;
     let mut queues = writer.queues.lock().await;
     queues.peer_settings = true;
@@ -633,8 +604,10 @@ async fn idle_peer_receives_settings_then_diagnostic_close() {
         limits(),
         true,
         None,
-        None,
-        Some(Duration::from_millis(10)),
+        ConnectionTimers {
+            idle_timeout: Some(Duration::from_millis(10)),
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut records = Framed::new(peer, LengthDelimitedCodec::new());
@@ -676,4 +649,123 @@ async fn peer_cancellation_during_close_allows_other_streams_to_drain() {
         .unwrap();
     assert_eq!(received, vec![1; 48]);
     tokio::join!(a.wait_closed(), b.wait_closed());
+}
+
+#[tokio::test]
+async fn graceful_close_rejects_blocked_writes_before_drain_finishes() {
+    let (io, _peer) = tokio::io::duplex(1);
+    let config = Limits {
+        max_queued_outbound_frames: 8,
+        drain_timeout: Duration::from_secs(10),
+        ..limits()
+    };
+    let conn = Connection::new(io, config, true, None, Default::default()).unwrap();
+    let (send, _recv) = conn.open_bi().await.unwrap();
+    send.write_chunk(Bytes::from_static(b"queued"))
+        .await
+        .unwrap();
+    let mut blocked = Box::pin(send.finish());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(blocked.as_mut().poll(&mut cx).is_pending());
+    conn.close("draining").await.unwrap();
+    assert!(matches!(
+        blocked.as_mut().poll(&mut cx),
+        Poll::Ready(Err(Error::ConnectionClosed))
+    ));
+    conn.abort();
+    conn.wait_closed().await;
+}
+
+#[tokio::test]
+async fn small_reads_do_not_pin_full_receive_pages() {
+    let (io, _peer) = tokio::io::duplex(1);
+    let conn = Connection::new(io, Limits::default(), true, None, Default::default()).unwrap();
+    let (_send, recv) = conn.open_bi().await.unwrap();
+    conn.shared
+        .on_remote_stream_frame(0, Bytes::from_static(b"x"), false)
+        .await
+        .unwrap();
+    let capacity = {
+        let inbound = recv.state.inbound.lock().unwrap();
+        match &inbound.chunks[0].data {
+            ReceiveBuffer::Page(page) => page.capacity(),
+            ReceiveBuffer::Shared(bytes) => bytes.len(),
+        }
+    };
+    assert!(capacity <= 256);
+    conn.abort();
+    conn.wait_closed().await;
+}
+
+#[tokio::test]
+async fn reset_discards_a_partially_read_buffer_and_releases_credit() {
+    let (a, b) = pair();
+    let (send, _reply) = a.open_bi().await.unwrap();
+    let (_response, mut recv) = b.accept_bi().await.unwrap();
+    send.write_chunk(Bytes::from_static(b"prefix"))
+        .await
+        .unwrap();
+    assert_eq!(recv.read_u8().await.unwrap(), b'p');
+    send.reset(42).await.unwrap();
+    until(|| recv.state.recv_terminal.load(Ordering::Acquire)).await;
+    // Credit must return even if the application never polls this handle again.
+    assert_eq!(
+        b.shared.inbound_conn_bytes.available_permits(),
+        limits().max_inbound_connection_bytes
+    );
+    let err = recv.read_u8().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(matches!(
+        err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        Some(Error::StreamReset(42))
+    ));
+    a.abort();
+    b.abort();
+    tokio::join!(a.wait_closed(), b.wait_closed());
+}
+
+#[test]
+fn payload_capacity_is_exact_at_every_length_boundary() {
+    for id in [0, 64, 16384, VarInt::MAX] {
+        let id = VarInt::from_u64(id).unwrap();
+        for threshold in [64, 16384, 1 << 30] {
+            for space in threshold - 2..=threshold + 10 {
+                let limit = space + 2 + id.encoded_len();
+                let n = stream_payload_capacity(limit, id);
+                let size = |len: usize| len + VarInt::from_u64(len as u64).unwrap().encoded_len();
+                assert!(size(n) <= space);
+                assert!(size(n + 1) > space);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_settings_times_out_without_an_idle_policy() {
+    let (io, mut peer) = tokio::io::duplex(128);
+    let timers = ConnectionTimers {
+        settings_timeout: Duration::from_millis(30),
+        ..Default::default()
+    };
+    let conn = Connection::new(io, limits(), true, None, timers).unwrap();
+    peer.write_all(&[0, 0, 0, 4, 5]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(matches!(
+            conn.accept_bi().await,
+            Err(Error::ConnectionClosed)
+        ));
+        conn.wait_closed().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn first_record_limit_applies_before_the_payload_arrives() {
+    let (io, mut peer) = tokio::io::duplex(128);
+    let conn = Connection::new(io, Limits::default(), true, None, Default::default()).unwrap();
+    peer.write_u32(26).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), conn.wait_closed())
+        .await
+        .unwrap();
 }
